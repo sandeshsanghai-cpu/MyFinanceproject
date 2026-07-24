@@ -1,89 +1,966 @@
-from fastapi import FastAPI, APIRouter
 from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
+import os
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
+import logging
+import uuid
+import io
+import re
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional, Annotated, Any
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
+from fastapi.responses import StreamingResponse, JSONResponse
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, EmailStr, ConfigDict, BeforeValidator
+from bson import ObjectId
+import bcrypt
+import jwt
+import httpx
+from reportlab.lib.pagesizes import A4
+from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+
+# ---------- MongoDB ----------
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
-app = FastAPI()
+# ---------- App & Router ----------
+app = FastAPI(title="CRM Finance & Expense API")
+api = APIRouter(prefix="/api")
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+# ---------- Constants ----------
+JWT_ALG = "HS256"
+ROLES = {"super_admin", "admin", "user"}
+PAYMENT_MODES = {"Cash", "UPI", "Bank Transfer", "Card"}
+DENOMINATIONS = [500, 200, 100, 50, 20, 10]
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+# ---------- Helpers ----------
+def jwt_secret() -> str:
+    return os.environ["JWT_SECRET"]
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+def hash_password(p: str) -> str:
+    return bcrypt.hashpw(p.encode(), bcrypt.gensalt()).decode()
+
+
+def verify_password(p: str, h: str) -> bool:
+    try:
+        return bcrypt.checkpw(p.encode(), h.encode())
+    except Exception:
+        return False
+
+
+def create_access_token(uid: str, email: str, role: str) -> str:
+    payload = {
+        "sub": uid, "email": email, "role": role,
+        "exp": datetime.now(timezone.utc) + timedelta(hours=12),
+        "type": "access",
+    }
+    return jwt.encode(payload, jwt_secret(), algorithm=JWT_ALG)
+
+
+def create_refresh_token(uid: str) -> str:
+    payload = {"sub": uid, "type": "refresh",
+               "exp": datetime.now(timezone.utc) + timedelta(days=7)}
+    return jwt.encode(payload, jwt_secret(), algorithm=JWT_ALG)
+
+
+def oid_str(o) -> str:
+    return str(o) if o is not None else None
+
+
+def clean_doc(d: dict) -> dict:
+    if not d:
+        return d
+    d = dict(d)
+    d["id"] = str(d.pop("_id"))
+    d.pop("password_hash", None)
+    return d
+
+
+def parse_date(s: Optional[str]) -> Optional[datetime]:
+    if not s:
+        return None
+    try:
+        # accept YYYY-MM-DD or ISO
+        if len(s) == 10:
+            return datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception:
+        raise HTTPException(400, f"Invalid date: {s}")
+
+
+def day_range(d: str) -> tuple:
+    start = parse_date(d)
+    end = start + timedelta(days=1)
+    return start.isoformat(), end.isoformat()
+
+
+async def audit(user: dict, action: str, entity: str, entity_id: str = None, meta: dict = None):
+    await db.audit_logs.insert_one({
+        "user_id": user["id"],
+        "user_email": user["email"],
+        "action": action,
+        "entity": entity,
+        "entity_id": entity_id,
+        "meta": meta or {},
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+# ---------- Auth Dependency ----------
+async def get_current_user(request: Request) -> dict:
+    token = request.cookies.get("access_token")
+    if not token:
+        h = request.headers.get("Authorization", "")
+        if h.startswith("Bearer "):
+            token = h[7:]
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    try:
+        payload = jwt.decode(token, jwt_secret(), algorithms=[JWT_ALG])
+        if payload.get("type") != "access":
+            raise HTTPException(401, "Invalid token type")
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(401, "User not found")
+        if user.get("status") == "inactive":
+            raise HTTPException(403, "Account disabled")
+        return clean_doc(user)
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(401, "Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid token")
+
+
+def require_role(*roles):
+    async def checker(user: dict = Depends(get_current_user)):
+        if user["role"] not in roles:
+            raise HTTPException(403, "Insufficient permission")
+        return user
+    return checker
+
+
+# ---------- Models ----------
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class UserIn(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+    role: str = "user"
+    status: str = "active"
+
+
+class UserUpdate(BaseModel):
+    name: Optional[str] = None
+    email: Optional[EmailStr] = None
+    password: Optional[str] = None
+    role: Optional[str] = None
+    status: Optional[str] = None
+
+
+class ModuleIn(BaseModel):
+    name: str
+    key: str
+    is_active: bool = True
+    is_visible: bool = True
+
+
+class ModuleUpdate(BaseModel):
+    name: Optional[str] = None
+    is_active: Optional[bool] = None
+    is_visible: Optional[bool] = None
+
+
+class CategoryIn(BaseModel):
+    name: str
+    status: str = "active"
+
+
+class CategoryUpdate(BaseModel):
+    name: Optional[str] = None
+    status: Optional[str] = None
+
+
+class CollectionIn(BaseModel):
+    date: str  # YYYY-MM-DD
+    amount: float
+    payment_mode: str
+    remarks: Optional[str] = ""
+    user_id: Optional[str] = None  # admin can set for another user
+
+
+class CollectionUpdate(BaseModel):
+    date: Optional[str] = None
+    amount: Optional[float] = None
+    payment_mode: Optional[str] = None
+    remarks: Optional[str] = None
+
+
+class ExpenseIn(BaseModel):
+    date: str
+    category_id: str
+    amount: float
+    description: Optional[str] = ""
+
+
+class ExpenseUpdate(BaseModel):
+    date: Optional[str] = None
+    category_id: Optional[str] = None
+    amount: Optional[float] = None
+    description: Optional[str] = None
+
+
+class DenominationIn(BaseModel):
+    date: str
+    counts: dict  # {"500": 3, "200": 2, ...}
+
+
+class WhatsAppShareIn(BaseModel):
+    date: str
+    to_number: str  # e164 without +, or with +
+
+
+# ---------- Startup ----------
+DEFAULT_MODULES = [
+    {"name": "Dashboard", "key": "dashboard"},
+    {"name": "Finance / Collections", "key": "collections"},
+    {"name": "Expenses", "key": "expenses"},
+    {"name": "Daily Sheet", "key": "daily_sheet"},
+    {"name": "Reports", "key": "reports"},
+    {"name": "Users", "key": "users"},
+    {"name": "Categories", "key": "categories"},
+    {"name": "Modules", "key": "modules"},
+    {"name": "Audit Logs", "key": "audit_logs"},
+]
+
+DEFAULT_CATEGORIES = ["Rent", "Salaries", "Utilities", "Supplies", "Travel", "Marketing", "Miscellaneous"]
+
+
+@app.on_event("startup")
+async def startup():
+    # indexes
+    await db.users.create_index("email", unique=True)
+    await db.modules.create_index("key", unique=True)
+    await db.expense_categories.create_index("name", unique=True)
+    await db.collections.create_index([("date", 1)])
+    await db.expenses.create_index([("date", 1)])
+    await db.denominations.create_index([("user_id", 1), ("date", 1)])
+
+    # seed super admin
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@crm.com").lower()
+    admin_pw = os.environ.get("ADMIN_PASSWORD", "Admin@123")
+    existing = await db.users.find_one({"email": admin_email})
+    if not existing:
+        await db.users.insert_one({
+            "name": "Super Admin",
+            "email": admin_email,
+            "password_hash": hash_password(admin_pw),
+            "role": "super_admin",
+            "status": "active",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        logger.info(f"Seeded super_admin: {admin_email}")
+
+    # seed modules
+    for m in DEFAULT_MODULES:
+        await db.modules.update_one(
+            {"key": m["key"]},
+            {"$setOnInsert": {**m, "is_active": True, "is_visible": True,
+                              "created_at": datetime.now(timezone.utc).isoformat()}},
+            upsert=True,
+        )
+
+    # seed categories
+    for name in DEFAULT_CATEGORIES:
+        await db.expense_categories.update_one(
+            {"name": name},
+            {"$setOnInsert": {"name": name, "status": "active",
+                              "created_at": datetime.now(timezone.utc).isoformat()}},
+            upsert=True,
+        )
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    client.close()
+
+
+# ---------- Auth Routes ----------
+@api.post("/auth/login")
+async def login(data: LoginIn, response: Response):
+    email = data.email.lower()
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(data.password, user["password_hash"]):
+        raise HTTPException(401, "Invalid email or password")
+    if user.get("status") == "inactive":
+        raise HTTPException(403, "Account disabled")
+    uid = str(user["_id"])
+    at = create_access_token(uid, email, user["role"])
+    rt = create_refresh_token(uid)
+    response.set_cookie("access_token", at, httponly=True, secure=True, samesite="none", max_age=43200, path="/")
+    response.set_cookie("refresh_token", rt, httponly=True, secure=True, samesite="none", max_age=604800, path="/")
+    return {"user": clean_doc(user), "token": at}
+
+
+@api.post("/auth/logout")
+async def logout(response: Response, user: dict = Depends(get_current_user)):
+    response.delete_cookie("access_token", path="/")
+    response.delete_cookie("refresh_token", path="/")
+    return {"ok": True}
+
+
+@api.get("/auth/me")
+async def me(user: dict = Depends(get_current_user)):
+    return user
+
+
+@api.post("/auth/refresh")
+async def refresh(request: Request, response: Response):
+    rt = request.cookies.get("refresh_token")
+    if not rt:
+        raise HTTPException(401, "No refresh token")
+    try:
+        payload = jwt.decode(rt, jwt_secret(), algorithms=[JWT_ALG])
+        if payload.get("type") != "refresh":
+            raise HTTPException(401, "Invalid token type")
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(401, "User not found")
+        at = create_access_token(str(user["_id"]), user["email"], user["role"])
+        response.set_cookie("access_token", at, httponly=True, secure=True, samesite="none", max_age=43200, path="/")
+        return {"ok": True}
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid refresh token")
+
+
+# ---------- User Management ----------
+@api.get("/users")
+async def list_users(user: dict = Depends(require_role("super_admin", "admin"))):
+    docs = await db.users.find({}).sort("created_at", -1).to_list(1000)
+    return [clean_doc(d) for d in docs]
+
+
+@api.post("/users")
+async def create_user(body: UserIn, user: dict = Depends(require_role("super_admin", "admin"))):
+    if body.role not in ROLES:
+        raise HTTPException(400, "Invalid role")
+    if body.role == "super_admin" and user["role"] != "super_admin":
+        raise HTTPException(403, "Only super_admin can create super_admin")
+    email = body.email.lower()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(400, "Email already exists")
+    doc = {
+        "name": body.name, "email": email,
+        "password_hash": hash_password(body.password),
+        "role": body.role, "status": body.status,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    res = await db.users.insert_one(doc)
+    new_id = str(res.inserted_id)
+    await audit(user, "create", "user", new_id, {"email": email, "role": body.role})
+    doc["_id"] = res.inserted_id
+    return clean_doc(doc)
+
+
+@api.put("/users/{uid}")
+async def update_user(uid: str, body: UserUpdate, user: dict = Depends(require_role("super_admin", "admin"))):
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    if "role" in updates:
+        if updates["role"] not in ROLES:
+            raise HTTPException(400, "Invalid role")
+        if updates["role"] == "super_admin" and user["role"] != "super_admin":
+            raise HTTPException(403, "Only super_admin can grant super_admin")
+    if "email" in updates:
+        updates["email"] = updates["email"].lower()
+    if "password" in updates:
+        updates["password_hash"] = hash_password(updates.pop("password"))
+    res = await db.users.update_one({"_id": ObjectId(uid)}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(404, "User not found")
+    await audit(user, "update", "user", uid, updates)
+    doc = await db.users.find_one({"_id": ObjectId(uid)})
+    return clean_doc(doc)
+
+
+@api.delete("/users/{uid}")
+async def delete_user(uid: str, user: dict = Depends(require_role("super_admin", "admin"))):
+    if uid == user["id"]:
+        raise HTTPException(400, "Cannot delete yourself")
+    target = await db.users.find_one({"_id": ObjectId(uid)})
+    if not target:
+        raise HTTPException(404, "User not found")
+    if target.get("role") == "super_admin" and user["role"] != "super_admin":
+        raise HTTPException(403, "Only super_admin can delete super_admin")
+    await db.users.delete_one({"_id": ObjectId(uid)})
+    await audit(user, "delete", "user", uid, {"email": target.get("email")})
+    return {"ok": True}
+
+
+# ---------- Modules ----------
+@api.get("/modules")
+async def list_modules(user: dict = Depends(get_current_user)):
+    docs = await db.modules.find({}).to_list(1000)
+    return [clean_doc(d) for d in docs]
+
+
+@api.put("/modules/{mid}")
+async def update_module(mid: str, body: ModuleUpdate, user: dict = Depends(require_role("super_admin"))):
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    res = await db.modules.update_one({"_id": ObjectId(mid)}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(404, "Module not found")
+    await audit(user, "update", "module", mid, updates)
+    doc = await db.modules.find_one({"_id": ObjectId(mid)})
+    return clean_doc(doc)
+
+
+@api.post("/modules")
+async def create_module(body: ModuleIn, user: dict = Depends(require_role("super_admin"))):
+    if await db.modules.find_one({"key": body.key}):
+        raise HTTPException(400, "Module key already exists")
+    doc = body.model_dump()
+    doc["created_at"] = datetime.now(timezone.utc).isoformat()
+    res = await db.modules.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await audit(user, "create", "module", str(res.inserted_id), {"key": body.key})
+    return clean_doc(doc)
+
+
+@api.delete("/modules/{mid}")
+async def delete_module(mid: str, user: dict = Depends(require_role("super_admin"))):
+    res = await db.modules.delete_one({"_id": ObjectId(mid)})
+    if res.deleted_count == 0:
+        raise HTTPException(404, "Module not found")
+    await audit(user, "delete", "module", mid, {})
+    return {"ok": True}
+
+
+# ---------- Categories ----------
+@api.get("/categories")
+async def list_categories(user: dict = Depends(get_current_user)):
+    docs = await db.expense_categories.find({}).sort("name", 1).to_list(1000)
+    return [clean_doc(d) for d in docs]
+
+
+@api.post("/categories")
+async def create_category(body: CategoryIn, user: dict = Depends(require_role("super_admin"))):
+    if await db.expense_categories.find_one({"name": body.name}):
+        raise HTTPException(400, "Category name already exists")
+    doc = {"name": body.name, "status": body.status,
+           "created_at": datetime.now(timezone.utc).isoformat()}
+    res = await db.expense_categories.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await audit(user, "create", "category", str(res.inserted_id), {"name": body.name})
+    return clean_doc(doc)
+
+
+@api.put("/categories/{cid}")
+async def update_category(cid: str, body: CategoryUpdate, user: dict = Depends(require_role("super_admin"))):
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    res = await db.expense_categories.update_one({"_id": ObjectId(cid)}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(404, "Category not found")
+    await audit(user, "update", "category", cid, updates)
+    doc = await db.expense_categories.find_one({"_id": ObjectId(cid)})
+    return clean_doc(doc)
+
+
+@api.delete("/categories/{cid}")
+async def delete_category(cid: str, user: dict = Depends(require_role("super_admin"))):
+    res = await db.expense_categories.delete_one({"_id": ObjectId(cid)})
+    if res.deleted_count == 0:
+        raise HTTPException(404, "Category not found")
+    await audit(user, "delete", "category", cid, {})
+    return {"ok": True}
+
+
+# ---------- Collections ----------
+def _visibility_filter(user: dict) -> dict:
+    if user["role"] in ("super_admin", "admin"):
+        return {}
+    return {"user_id": user["id"]}
+
+
+@api.get("/collections")
+async def list_collections(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    user_id: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    q = _visibility_filter(user)
+    if user_id and user["role"] in ("super_admin", "admin"):
+        q["user_id"] = user_id
+    if date_from or date_to:
+        rng = {}
+        if date_from:
+            rng["$gte"] = parse_date(date_from).isoformat()
+        if date_to:
+            rng["$lt"] = (parse_date(date_to) + timedelta(days=1)).isoformat()
+        q["date"] = rng
+    docs = await db.collections.find(q).sort("date", -1).to_list(2000)
+    # enrich with user name
+    user_ids = list({d["user_id"] for d in docs})
+    users = {}
+    if user_ids:
+        for u in await db.users.find({"_id": {"$in": [ObjectId(x) for x in user_ids]}}).to_list(1000):
+            users[str(u["_id"])] = u.get("name")
+    result = []
+    for d in docs:
+        c = clean_doc(d)
+        c["user_name"] = users.get(c["user_id"], "—")
+        result.append(c)
+    return result
+
+
+@api.post("/collections")
+async def create_collection(body: CollectionIn, user: dict = Depends(get_current_user)):
+    if body.payment_mode not in PAYMENT_MODES:
+        raise HTTPException(400, "Invalid payment mode")
+    dt = parse_date(body.date)
+    uid = body.user_id if (body.user_id and user["role"] in ("super_admin", "admin")) else user["id"]
+    doc = {
+        "user_id": uid, "date": dt.isoformat(),
+        "amount": float(body.amount),
+        "payment_mode": body.payment_mode,
+        "remarks": body.remarks or "",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_by": user["id"],
+    }
+    res = await db.collections.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await audit(user, "create", "collection", str(res.inserted_id), {"amount": body.amount})
+    return clean_doc(doc)
+
+
+@api.put("/collections/{cid}")
+async def update_collection(cid: str, body: CollectionUpdate, user: dict = Depends(get_current_user)):
+    existing = await db.collections.find_one({"_id": ObjectId(cid)})
+    if not existing:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "user" and existing["user_id"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    if "date" in updates:
+        updates["date"] = parse_date(updates["date"]).isoformat()
+    if "payment_mode" in updates and updates["payment_mode"] not in PAYMENT_MODES:
+        raise HTTPException(400, "Invalid payment mode")
+    if "amount" in updates:
+        updates["amount"] = float(updates["amount"])
+    await db.collections.update_one({"_id": ObjectId(cid)}, {"$set": updates})
+    await audit(user, "update", "collection", cid, updates)
+    doc = await db.collections.find_one({"_id": ObjectId(cid)})
+    return clean_doc(doc)
+
+
+@api.delete("/collections/{cid}")
+async def delete_collection(cid: str, user: dict = Depends(get_current_user)):
+    existing = await db.collections.find_one({"_id": ObjectId(cid)})
+    if not existing:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "user" and existing["user_id"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    await db.collections.delete_one({"_id": ObjectId(cid)})
+    await audit(user, "delete", "collection", cid, {})
+    return {"ok": True}
+
+
+# ---------- Expenses ----------
+@api.get("/expenses")
+async def list_expenses(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    category_id: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    q = _visibility_filter(user)
+    if category_id:
+        q["category_id"] = category_id
+    if date_from or date_to:
+        rng = {}
+        if date_from:
+            rng["$gte"] = parse_date(date_from).isoformat()
+        if date_to:
+            rng["$lt"] = (parse_date(date_to) + timedelta(days=1)).isoformat()
+        q["date"] = rng
+    docs = await db.expenses.find(q).sort("date", -1).to_list(2000)
+    # enrich
+    cat_ids = list({d.get("category_id") for d in docs if d.get("category_id")})
+    cats = {}
+    if cat_ids:
+        for c in await db.expense_categories.find({"_id": {"$in": [ObjectId(x) for x in cat_ids]}}).to_list(1000):
+            cats[str(c["_id"])] = c.get("name")
+    user_ids = list({d["user_id"] for d in docs})
+    users = {}
+    if user_ids:
+        for u in await db.users.find({"_id": {"$in": [ObjectId(x) for x in user_ids]}}).to_list(1000):
+            users[str(u["_id"])] = u.get("name")
+    result = []
+    for d in docs:
+        e = clean_doc(d)
+        e["category_name"] = cats.get(e.get("category_id"), "—")
+        e["user_name"] = users.get(e["user_id"], "—")
+        result.append(e)
+    return result
+
+
+@api.post("/expenses")
+async def create_expense(body: ExpenseIn, user: dict = Depends(get_current_user)):
+    cat = await db.expense_categories.find_one({"_id": ObjectId(body.category_id)})
+    if not cat:
+        raise HTTPException(400, "Invalid category")
+    dt = parse_date(body.date)
+    doc = {
+        "user_id": user["id"], "date": dt.isoformat(),
+        "category_id": body.category_id,
+        "amount": float(body.amount),
+        "description": body.description or "",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    res = await db.expenses.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await audit(user, "create", "expense", str(res.inserted_id), {"amount": body.amount})
+    return clean_doc(doc)
+
+
+@api.put("/expenses/{eid}")
+async def update_expense(eid: str, body: ExpenseUpdate, user: dict = Depends(get_current_user)):
+    existing = await db.expenses.find_one({"_id": ObjectId(eid)})
+    if not existing:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "user" and existing["user_id"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    if "date" in updates:
+        updates["date"] = parse_date(updates["date"]).isoformat()
+    if "amount" in updates:
+        updates["amount"] = float(updates["amount"])
+    await db.expenses.update_one({"_id": ObjectId(eid)}, {"$set": updates})
+    await audit(user, "update", "expense", eid, updates)
+    doc = await db.expenses.find_one({"_id": ObjectId(eid)})
+    return clean_doc(doc)
+
+
+@api.delete("/expenses/{eid}")
+async def delete_expense(eid: str, user: dict = Depends(get_current_user)):
+    existing = await db.expenses.find_one({"_id": ObjectId(eid)})
+    if not existing:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "user" and existing["user_id"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    await db.expenses.delete_one({"_id": ObjectId(eid)})
+    await audit(user, "delete", "expense", eid, {})
+    return {"ok": True}
+
+
+# ---------- Dashboard ----------
+@api.get("/dashboard/summary")
+async def dashboard_summary(user: dict = Depends(get_current_user)):
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    start, end = day_range(today)
+    q = _visibility_filter(user)
+    q_today_col = {**q, "date": {"$gte": start, "$lt": end}}
+    q_today_exp = {**q, "date": {"$gte": start, "$lt": end}}
+    col_docs = await db.collections.find(q_today_col).to_list(2000)
+    exp_docs = await db.expenses.find(q_today_exp).to_list(2000)
+    today_collection = sum(d["amount"] for d in col_docs)
+    today_expense = sum(d["amount"] for d in exp_docs)
+    mode_wise = {}
+    for d in col_docs:
+        mode_wise[d["payment_mode"]] = mode_wise.get(d["payment_mode"], 0) + d["amount"]
+
+    # 7 day trend
+    trend = []
+    for i in range(6, -1, -1):
+        day = (datetime.now(timezone.utc) - timedelta(days=i)).strftime("%Y-%m-%d")
+        s, e = day_range(day)
+        qc = {**q, "date": {"$gte": s, "$lt": e}}
+        qe = {**q, "date": {"$gte": s, "$lt": e}}
+        c_docs = await db.collections.find(qc).to_list(2000)
+        e_docs = await db.expenses.find(qe).to_list(2000)
+        trend.append({
+            "date": day,
+            "collection": sum(x["amount"] for x in c_docs),
+            "expense": sum(x["amount"] for x in e_docs),
+        })
+
+    # month summary (last 6 months)
+    monthly = []
+    now = datetime.now(timezone.utc)
+    for i in range(5, -1, -1):
+        m = (now.month - i - 1) % 12 + 1
+        y = now.year + ((now.month - i - 1) // 12)
+        start_m = datetime(y, m, 1, tzinfo=timezone.utc)
+        if m == 12:
+            end_m = datetime(y + 1, 1, 1, tzinfo=timezone.utc)
+        else:
+            end_m = datetime(y, m + 1, 1, tzinfo=timezone.utc)
+        qc = {**q, "date": {"$gte": start_m.isoformat(), "$lt": end_m.isoformat()}}
+        qe = {**q, "date": {"$gte": start_m.isoformat(), "$lt": end_m.isoformat()}}
+        c_docs = await db.collections.find(qc).to_list(5000)
+        e_docs = await db.expenses.find(qe).to_list(5000)
+        monthly.append({
+            "month": start_m.strftime("%b %Y"),
+            "collection": sum(x["amount"] for x in c_docs),
+            "expense": sum(x["amount"] for x in e_docs),
+        })
+
+    return {
+        "today_collection": today_collection,
+        "today_expense": today_expense,
+        "net_balance": today_collection - today_expense,
+        "mode_wise": mode_wise,
+        "trend": trend,
+        "monthly": monthly,
+        "count_collections_today": len(col_docs),
+        "count_expenses_today": len(exp_docs),
+    }
+
+
+# ---------- Daily Sheet ----------
+@api.get("/daily-sheet")
+async def daily_sheet(date: str, user: dict = Depends(get_current_user)):
+    start, end = day_range(date)
+    q_col = {**_visibility_filter(user), "date": {"$gte": start, "$lt": end}}
+    q_exp = {**_visibility_filter(user), "date": {"$gte": start, "$lt": end}}
+    cols = await db.collections.find(q_col).to_list(2000)
+    exps = await db.expenses.find(q_exp).to_list(2000)
+    mode_wise = {}
+    for d in cols:
+        mode_wise[d["payment_mode"]] = mode_wise.get(d["payment_mode"], 0) + d["amount"]
+    # categorize expenses
+    cat_ids = list({d.get("category_id") for d in exps if d.get("category_id")})
+    cat_names = {}
+    if cat_ids:
+        for c in await db.expense_categories.find({"_id": {"$in": [ObjectId(x) for x in cat_ids]}}).to_list(1000):
+            cat_names[str(c["_id"])] = c.get("name")
+    cat_wise = {}
+    for d in exps:
+        n = cat_names.get(d.get("category_id"), "Uncategorized")
+        cat_wise[n] = cat_wise.get(n, 0) + d["amount"]
+
+    denom = await db.denominations.find_one({"user_id": user["id"], "date": date})
+    counts = denom["counts"] if denom else {str(d): 0 for d in DENOMINATIONS}
+
+    return {
+        "date": date,
+        "user": {"id": user["id"], "name": user["name"]},
+        "total_collection": sum(d["amount"] for d in cols),
+        "total_expense": sum(d["amount"] for d in exps),
+        "mode_wise": mode_wise,
+        "category_wise": cat_wise,
+        "denominations": counts,
+        "collections": [clean_doc(d) for d in cols],
+        "expenses": [clean_doc(d) for d in exps],
+    }
+
+
+@api.post("/daily-sheet/denominations")
+async def save_denominations(body: DenominationIn, user: dict = Depends(get_current_user)):
+    # validate keys
+    for k in body.counts.keys():
+        if int(k) not in DENOMINATIONS:
+            raise HTTPException(400, f"Invalid denomination: {k}")
+    await db.denominations.update_one(
+        {"user_id": user["id"], "date": body.date},
+        {"$set": {"user_id": user["id"], "date": body.date,
+                  "counts": {k: int(v) for k, v in body.counts.items()},
+                  "updated_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True,
+    )
+    return {"ok": True}
+
+
+# ---------- Reports & PDF ----------
+@api.get("/reports")
+async def reports(
+    date_from: str,
+    date_to: str,
+    kind: str = "combined",  # collection | expense | combined
+    user: dict = Depends(require_role("super_admin", "admin")),
+):
+    start = parse_date(date_from).isoformat()
+    end = (parse_date(date_to) + timedelta(days=1)).isoformat()
+    rng = {"date": {"$gte": start, "$lt": end}}
+
+    result: dict = {"date_from": date_from, "date_to": date_to, "kind": kind}
+    if kind in ("collection", "combined"):
+        cols = await db.collections.find(rng).sort("date", -1).to_list(5000)
+        uids = list({d["user_id"] for d in cols})
+        users = {}
+        if uids:
+            for u in await db.users.find({"_id": {"$in": [ObjectId(x) for x in uids]}}).to_list(1000):
+                users[str(u["_id"])] = u.get("name")
+        c_list = []
+        for d in cols:
+            item = clean_doc(d)
+            item["user_name"] = users.get(item["user_id"], "—")
+            c_list.append(item)
+        result["collections"] = c_list
+        result["total_collection"] = sum(d["amount"] for d in cols)
+    if kind in ("expense", "combined"):
+        exps = await db.expenses.find(rng).sort("date", -1).to_list(5000)
+        cat_ids = list({d.get("category_id") for d in exps if d.get("category_id")})
+        cats = {}
+        if cat_ids:
+            for c in await db.expense_categories.find({"_id": {"$in": [ObjectId(x) for x in cat_ids]}}).to_list(1000):
+                cats[str(c["_id"])] = c.get("name")
+        e_list = []
+        for d in exps:
+            item = clean_doc(d)
+            item["category_name"] = cats.get(item.get("category_id"), "—")
+            e_list.append(item)
+        result["expenses"] = e_list
+        result["total_expense"] = sum(d["amount"] for d in exps)
+    if kind == "combined":
+        result["net"] = result.get("total_collection", 0) - result.get("total_expense", 0)
+    return result
+
+
+def _rupee(n: float) -> str:
+    return f"Rs. {n:,.2f}"
+
+
+@api.get("/reports/pdf")
+async def report_pdf(
+    date_from: str,
+    date_to: str,
+    kind: str = "combined",
+    user: dict = Depends(require_role("super_admin", "admin")),
+):
+    data = await reports(date_from, date_to, kind, user)  # type: ignore
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=18 * mm, bottomMargin=18 * mm,
+                            leftMargin=15 * mm, rightMargin=15 * mm)
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("title", parent=styles["Heading1"], fontSize=18, textColor=colors.HexColor("#002FA7"))
+    subtitle = ParagraphStyle("sub", parent=styles["Normal"], fontSize=10, textColor=colors.HexColor("#71717a"))
+    story = []
+    story.append(Paragraph("CRM Finance Report", title_style))
+    story.append(Paragraph(f"Period: {date_from} to {date_to} &nbsp;•&nbsp; Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}", subtitle))
+    story.append(Spacer(1, 12))
+
+    def build_table(header, rows):
+        t = Table([header] + rows, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#002FA7")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#e5e7eb")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f9fafb")]),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ALIGN", (-1, 0), (-1, -1), "RIGHT"),
+        ]))
+        return t
+
+    if kind in ("collection", "combined"):
+        story.append(Paragraph("Collections", styles["Heading2"]))
+        rows = []
+        for c in data.get("collections", []):
+            rows.append([c["date"][:10], c.get("user_name", ""), c["payment_mode"], c.get("remarks", "") or "-", _rupee(c["amount"])])
+        rows.append(["", "", "", "TOTAL", _rupee(data.get("total_collection", 0))])
+        story.append(build_table(["Date", "User", "Mode", "Remarks", "Amount"], rows))
+        story.append(Spacer(1, 14))
+
+    if kind in ("expense", "combined"):
+        story.append(Paragraph("Expenses", styles["Heading2"]))
+        rows = []
+        for e in data.get("expenses", []):
+            rows.append([e["date"][:10], e.get("category_name", ""), e.get("description", "") or "-", _rupee(e["amount"])])
+        rows.append(["", "", "TOTAL", _rupee(data.get("total_expense", 0))])
+        story.append(build_table(["Date", "Category", "Description", "Amount"], rows))
+        story.append(Spacer(1, 14))
+
+    if kind == "combined":
+        story.append(Paragraph(
+            f"<b>Net Balance:</b> {_rupee(data.get('net', 0))}",
+            ParagraphStyle("net", parent=styles["Normal"], fontSize=13, textColor=colors.HexColor("#059669"))
+        ))
+
+    doc.build(story)
+    buf.seek(0)
+    fname = f"report_{date_from}_to_{date_to}.pdf"
+    return StreamingResponse(buf, media_type="application/pdf",
+                             headers={"Content-Disposition": f"attachment; filename={fname}"})
+
+
+# ---------- Audit Logs ----------
+@api.get("/audit-logs")
+async def audit_logs(limit: int = 200, user: dict = Depends(require_role("super_admin", "admin"))):
+    docs = await db.audit_logs.find({}).sort("created_at", -1).to_list(min(limit, 1000))
+    return [clean_doc(d) for d in docs]
+
+
+# ---------- WhatsApp ----------
+@api.post("/whatsapp/share-daily")
+async def whatsapp_share(body: WhatsAppShareIn, user: dict = Depends(get_current_user)):
+    sheet = await daily_sheet(body.date, user)  # type: ignore
+    text = (
+        f"*Daily Report* — {body.date}\n"
+        f"👤 {sheet['user']['name']}\n\n"
+        f"*Collections:* Rs. {sheet['total_collection']:,.2f}\n"
+        + "".join([f"  • {k}: Rs. {v:,.2f}\n" for k, v in sheet["mode_wise"].items()])
+        + f"\n*Expenses:* Rs. {sheet['total_expense']:,.2f}\n"
+        + "".join([f"  • {k}: Rs. {v:,.2f}\n" for k, v in sheet["category_wise"].items()])
+        + f"\n*Net Balance:* Rs. {sheet['total_collection'] - sheet['total_expense']:,.2f}"
+    )
+
+    token = os.environ.get("WHATSAPP_ACCESS_TOKEN", "")
+    phone_id = os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "")
+    to = re.sub(r"[^\d]", "", body.to_number)
+
+    if not token or not phone_id:
+        # stubbed: log & return preview
+        logger.info(f"[WhatsApp STUB] to={to}\n{text}")
+        await audit(user, "whatsapp_share_stub", "daily_sheet", body.date, {"to": to})
+        return {"ok": True, "sent": False, "reason": "WhatsApp credentials not configured",
+                "preview": text}
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.post(
+                f"https://graph.facebook.com/v20.0/{phone_id}/messages",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json={"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": text}},
+            )
+        await audit(user, "whatsapp_share", "daily_sheet", body.date, {"to": to, "status": r.status_code})
+        if r.status_code >= 400:
+            return {"ok": False, "sent": False, "error": r.text, "preview": text}
+        return {"ok": True, "sent": True, "response": r.json(), "preview": text}
+    except Exception as ex:
+        logger.exception("WhatsApp send failed")
+        return {"ok": False, "sent": False, "error": str(ex), "preview": text}
+
+
+# ---------- Root ----------
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"service": "CRM Finance API", "status": "ok"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
-
-# Include the router in the main app
-app.include_router(api_router)
+app.include_router(api)
 
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=[os.environ.get("FRONTEND_URL", "http://localhost:3000"), "http://localhost:3000"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
