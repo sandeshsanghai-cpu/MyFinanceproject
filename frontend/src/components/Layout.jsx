@@ -1,4 +1,4 @@
-import { NavLink, Outlet, useNavigate } from "react-router-dom";
+import { NavLink, Outlet, useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import {
   LayoutDashboard,
@@ -12,30 +12,89 @@ import {
   ScrollText,
   LogOut,
   ChevronsLeft,
+  ChevronDown,
+  Landmark,
+  Settings,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
+// Navigation model. Groups have children (dropdown); items are top-level.
 const NAV = [
-  { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: ["super_admin", "admin", "user"] },
-  { to: "/collections", label: "Collections", icon: Wallet, roles: ["super_admin", "admin", "user"] },
-  { to: "/expenses", label: "Expenses", icon: Receipt, roles: ["super_admin", "admin", "user"] },
-  { to: "/daily-sheet", label: "Daily Sheet", icon: FileText, roles: ["super_admin", "admin", "user"] },
-  { to: "/reports", label: "Reports", icon: BarChart3, roles: ["super_admin", "admin"] },
-  { to: "/users", label: "Users", icon: Users, roles: ["super_admin", "admin"] },
-  { to: "/categories", label: "Categories", icon: Tags, roles: ["super_admin"] },
-  { to: "/modules", label: "Modules", icon: Layers, roles: ["super_admin"] },
-  { to: "/audit-logs", label: "Audit Logs", icon: ScrollText, roles: ["super_admin", "admin"] },
+  {
+    type: "item",
+    to: "/dashboard",
+    label: "Dashboard",
+    icon: LayoutDashboard,
+    roles: ["super_admin", "admin", "user"],
+  },
+  {
+    type: "group",
+    key: "finance",
+    label: "Finance",
+    icon: Landmark,
+    roles: ["super_admin", "admin", "user"],
+    children: [
+      { to: "/collections", label: "Collections", icon: Wallet, roles: ["super_admin", "admin", "user"] },
+      { to: "/expenses", label: "Expenses", icon: Receipt, roles: ["super_admin", "admin", "user"] },
+      { to: "/daily-sheet", label: "Daily Sheet", icon: FileText, roles: ["super_admin", "admin", "user"] },
+      { to: "/reports", label: "Reports", icon: BarChart3, roles: ["super_admin", "admin"] },
+    ],
+  },
+  {
+    type: "group",
+    key: "settings",
+    label: "Settings",
+    icon: Settings,
+    roles: ["super_admin", "admin"],
+    children: [
+      { to: "/categories", label: "Expense Categories", icon: Tags, roles: ["super_admin"] },
+      { to: "/users", label: "Users", icon: Users, roles: ["super_admin", "admin"] },
+    ],
+  },
+  {
+    type: "item",
+    to: "/modules",
+    label: "Modules",
+    icon: Layers,
+    roles: ["super_admin"],
+  },
+  {
+    type: "item",
+    to: "/audit-logs",
+    label: "Audit Logs",
+    icon: ScrollText,
+    roles: ["super_admin", "admin"],
+  },
 ];
 
 const roleLabel = (r) =>
   ({ super_admin: "Super Admin", admin: "Admin", user: "User" }[r] || r);
 
+const filterByRole = (node, role) => {
+  if (!node.roles.includes(role)) return null;
+  if (node.type === "group") {
+    const children = node.children.filter((c) => c.roles.includes(role));
+    if (children.length === 0) return null;
+    return { ...node, children };
+  }
+  return node;
+};
+
 export default function Layout() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [collapsed, setCollapsed] = useState(false);
+  const [openGroups, setOpenGroups] = useState({ finance: true, settings: true });
+
+  // Ensure the group containing the active route is expanded
+  useEffect(() => {
+    const g = NAV.find(
+      (n) => n.type === "group" && n.children.some((c) => location.pathname.startsWith(c.to))
+    );
+    if (g) setOpenGroups((prev) => ({ ...prev, [g.key]: true }));
+  }, [location.pathname]);
 
   const doLogout = async () => {
     await logout();
@@ -48,6 +107,8 @@ export default function Layout() {
     .join("")
     .slice(0, 2)
     .toUpperCase();
+
+  const visibleNav = NAV.map((n) => filterByRole(n, user?.role)).filter(Boolean);
 
   return (
     <div className="flex min-h-screen bg-[#F9FAFB]">
@@ -76,23 +137,81 @@ export default function Layout() {
         </div>
 
         <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-          {NAV.filter((i) => i.roles.includes(user?.role)).map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              data-testid={`nav-${item.to.replace("/", "")}`}
-              className={({ isActive }) =>
-                `group flex items-center gap-3 px-3 py-2 rounded-md text-sm transition-colors ${
-                  isActive
-                    ? "bg-[#002FA7] text-white"
-                    : "text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950"
-                }`
-              }
-            >
-              <item.icon className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-              {!collapsed && <span className="truncate">{item.label}</span>}
-            </NavLink>
-          ))}
+          {visibleNav.map((node) => {
+            if (node.type === "item") {
+              return (
+                <NavLink
+                  key={node.to}
+                  to={node.to}
+                  data-testid={`nav-${node.to.replace("/", "")}`}
+                  className={({ isActive }) =>
+                    `group flex items-center gap-3 px-3 py-2 rounded-md text-sm transition-colors ${
+                      isActive
+                        ? "bg-[#002FA7] text-white"
+                        : "text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950"
+                    }`
+                  }
+                >
+                  <node.icon className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+                  {!collapsed && <span className="truncate">{node.label}</span>}
+                </NavLink>
+              );
+            }
+            // Group
+            const isOpen = collapsed ? true : !!openGroups[node.key];
+            const anyActive = node.children.some((c) => location.pathname.startsWith(c.to));
+            return (
+              <div key={node.key} className="space-y-1">
+                <button
+                  type="button"
+                  data-testid={`nav-group-${node.key}`}
+                  onClick={() =>
+                    !collapsed && setOpenGroups((p) => ({ ...p, [node.key]: !p[node.key] }))
+                  }
+                  className={`w-full group flex items-center gap-3 px-3 py-2 rounded-md text-sm transition-colors ${
+                    anyActive
+                      ? "text-zinc-950 font-medium"
+                      : "text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950"
+                  }`}
+                >
+                  <node.icon className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+                  {!collapsed && (
+                    <>
+                      <span className="flex-1 text-left truncate">{node.label}</span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-zinc-400 transition-transform ${
+                          isOpen ? "rotate-0" : "-rotate-90"
+                        }`}
+                      />
+                    </>
+                  )}
+                </button>
+                {isOpen && (
+                  <div
+                    className={`${collapsed ? "" : "ml-3 pl-3 border-l border-zinc-200"} space-y-1`}
+                  >
+                    {node.children.map((c) => (
+                      <NavLink
+                        key={c.to}
+                        to={c.to}
+                        data-testid={`nav-${c.to.replace("/", "")}`}
+                        className={({ isActive }) =>
+                          `flex items-center gap-3 px-3 py-2 rounded-md text-sm transition-colors ${
+                            isActive
+                              ? "bg-[#002FA7] text-white"
+                              : "text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950"
+                          }`
+                        }
+                      >
+                        <c.icon className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+                        {!collapsed && <span className="truncate">{c.label}</span>}
+                      </NavLink>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </nav>
 
         <div className="p-3 border-t border-zinc-200">
