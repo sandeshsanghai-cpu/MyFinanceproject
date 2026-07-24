@@ -1,0 +1,90 @@
+{
+  "theme": "Light theme preferred (Archetype: Swiss & High-Contrast for absolute clarity and data hierarchy).",
+  "typography": {
+    "headings": {
+      "family": "Work Sans",
+      "classes": "font-sans tracking-tight text-zinc-950 font-semibold"
+    },
+    "body": {
+      "family": "IBM Plex Sans",
+      "classes": "font-sans leading-relaxed text-zinc-800"
+    },
+    "data_and_numbers": {
+      "family": "JetBrains Mono",
+      "classes": "font-mono tracking-tighter",
+      "description": "CRITICAL: Use for all currency amounts, denominations, dates, and tabular data."
+    }
+  },
+  "colors": {
+    "background": "bg-[#F9FAFB]",
+    "surface": "bg-white",
+    "primary": "bg-[#002FA7] text-white hover:bg-[#002FA7]/90",
+    "success": "text-[#059669] bg-[#10B981]/10 border-[#10B981]/20",
+    "danger": "text-[#DC2626] bg-[#EF4444]/10 border-[#EF4444]/20",
+    "border": "border-zinc-200",
+    "text_primary": "text-zinc-950",
+    "text_secondary": "text-zinc-500",
+    "rules": [
+      "Use pure white cards on a slightly off-white (#F9FAFB) background to create structural hierarchy without heavy shadows.",
+      "Primary CTA should be International Klein Blue (#002FA7) for absolute trust and action-orientation.",
+      "Green for daily collections, Red for daily expenses. Always pair with 10% opacity background for pills/badges.",
+      "Never use pure black; use text-zinc-950 or text-zinc-900."
+    ]
+  },
+  "spacing_and_layout": {
+    "dashboard_grid": "grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-6",
+    "container_padding": "p-6 md:p-8",
+    "card_style": "bg-white border border-zinc-200 rounded-md p-6 transition-transform duration-200 ease-out hover:-translate-y-[2px] hover:shadow-md",
+    "rules": [
+      "High Density Grid for the main dashboard (Data Correlation, Scanability).",
+      "Optical Alignment: Ensure padding inside cards prevents text collision. Never let text touch the border.",
+      "Printable A4 Sheet: Must use `@media print` or Tailwind's `print:` modifiers. Hide sidebars/nav via `print:hidden`. Set explicit physical dimensions for the sheet container (e.g., `max-w-[210mm]`)."
+    ]
+  },
+  "component_instructions": {
+    "forms": "Use Shadcn Form, Input, and Select. Ensure inputs have a clear 1px border. Focus states MUST have higher contrast (e.g., `focus:ring-2 focus:ring-[#002FA7]`).",
+    "tables": "Use Shadcn Table. Dense rows for the printable sheet. Currency columns must be right-aligned and use JetBrains Mono.",
+    "charts": "Use Recharts (Shadcn charts). Line chart for daily trends, Bar chart for monthly comparisons. Keep tooltips clean and monochrome.",
+    "modals": "Use Shadcn Dialog for the WhatsApp share and Expense Category creation.",
+    "toasts": "Use Sonner for success/error notifications (e.g., 'Collection Saved', 'PDF Generated').",
+    "printable_sheet": "Create a dedicated layout forcing a 2-column layout (Collections Left, Expenses Right) and a bottom full-width table for Currency Denominations (₹500/200/100/50/20/10). Remove all drop-shadows and interactive styles for print."
+  },
+  "icons_and_assets": {
+    "library": "lucide-react",
+    "style": "Stroke width 1.5 or 2, absolute clarity. No decorative icons.",
+    "image_urls": {
+      "login_background": {
+        "url": "https://images.pexels.com/photos/36123565/pexels-photo-36123565.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Minimalist office desk. Use as a half-screen background on the login page (bg-cover, bg-center) with a subtle bg-zinc-900/10 overlay."
+      },
+      "empty_state": {
+        "url": "https://images.pexels.com/photos/13129478/pexels-photo-13129478.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Abstract geometric shapes. Use for 'No Data' empty states in charts or tables (set opacity to 20% or use as an illustrative accent)."
+      }
+    }
+  },
+  "accessibility_and_interactions": {
+    "focus": "All interactive elements must have focus:ring-2 focus:ring-offset-1 focus:ring-[#002FA7].",
+    "hover": "Explicitly set hover text/bg colors. e.g., hover:bg-zinc-100 hover:text-zinc-900.",
+    "motion": "Respect prefers-reduced-motion. Keep animations snappy (0.2s duration). Avoid bouncy effects in finance apps."
+  },
+  "testing": {
+    "rules": "All interactive and key informational elements MUST include a data-testid attribute.",
+    "examples": [
+      "data-testid='login-submit-btn'",
+      "data-testid='collection-amount-input'",
+      "data-testid='print-sheet-btn'",
+      "data-testid='whatsapp-share-btn'"
+    ]
+  },
+  "universal_guidelines_for_main_agent": [
+    "NEVER use generic placeholder texts like 'Lorem Ipsum'. Always use realistic finance/CRM data.",
+    "NEVER apply universal transition (transition: all). Use specific transitions (e.g., transition-colors, transition-transform).",
+    "DO NOT center align the app container. Use left-aligned layouts for dense data.",
+    "DO NOT use a completely transparent background on dropdowns or modals. Always use solid white or glassmorphism (backdrop-blur-xl bg-white/90).",
+    "Ensure the A4 Print Sheet works flawlessly by hiding non-essential UI (Sidebar, Header, Buttons) via 'print:hidden' utility classes.",
+    "Avoid the 'Vercel-look' default; inject the Swiss Brutalism archetype by using sharp 1px borders and strong primary actions.",
+    "Use 2-3x more spacing (p-6, p-8) around major layout sections to prevent the CRM from feeling cramped.",
+    "Always explicitly set text color on hover. Do not rely on inheritance."
+  ]
+}
