@@ -15,6 +15,12 @@ import DailySheet from "@/pages/DailySheet";
 import AuditLogs from "@/pages/AuditLogs";
 import BusinessProfile from "@/pages/BusinessProfile";
 import Notifications from "@/pages/Notifications";
+import StockDashboard from "@/pages/inventory/StockDashboard";
+import PurchaseEntry from "@/pages/inventory/PurchaseEntry";
+import ProductUsage from "@/pages/inventory/ProductUsage";
+import StockReturn from "@/pages/inventory/StockReturn";
+import InventoryVendors from "@/pages/inventory/Vendors";
+import ProductCategories from "@/pages/inventory/ProductCategories";
 import { Toaster } from "sonner";
 
 function App() {
@@ -32,6 +38,11 @@ function App() {
                 <Route path="/expenses" element={<Expenses />} />
                 <Route path="/daily-sheet" element={<DailySheet />} />
                 <Route path="/notifications" element={<Notifications />} />
+                <Route path="/inventory" element={<StockDashboard />} />
+                <Route path="/inventory/purchase" element={<PurchaseEntry />} />
+                <Route path="/inventory/usage" element={<ProductUsage />} />
+                <Route path="/inventory/return" element={<StockReturn />} />
+                <Route path="/inventory/vendors" element={<InventoryVendors readOnly />} />
               </Route>
             </Route>
             <Route element={<ProtectedRoute roles={["super_admin", "admin"]} />}>
@@ -40,6 +51,8 @@ function App() {
                 <Route path="/users" element={<Users />} />
                 <Route path="/audit-logs" element={<AuditLogs />} />
                 <Route path="/business-profile" element={<BusinessProfile />} />
+                <Route path="/product-categories" element={<ProductCategories />} />
+                <Route path="/vendors" element={<InventoryVendors />} />
               </Route>
             </Route>
             <Route element={<ProtectedRoute roles={["super_admin"]} />}>

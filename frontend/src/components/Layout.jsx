@@ -17,6 +17,12 @@ import {
   Settings,
   Building2,
   Bell,
+  Boxes,
+  PackagePlus,
+  PackageCheck,
+  PackageMinus,
+  Truck,
+  Package,
 } from "lucide-react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { useEffect, useState } from "react";
@@ -45,6 +51,20 @@ const NAV = [
   },
   {
     type: "group",
+    key: "inventory",
+    label: "Inventory",
+    icon: Boxes,
+    roles: ["super_admin", "admin", "user"],
+    children: [
+      { to: "/inventory", label: "Stock Dashboard", icon: LayoutDashboard, roles: ["super_admin", "admin", "user"] },
+      { to: "/inventory/purchase", label: "Purchase Entry", icon: PackagePlus, roles: ["super_admin", "admin", "user"] },
+      { to: "/inventory/usage", label: "Product Usage", icon: PackageCheck, roles: ["super_admin", "admin", "user"] },
+      { to: "/inventory/return", label: "Stock Return", icon: PackageMinus, roles: ["super_admin", "admin", "user"] },
+      { to: "/inventory/vendors", label: "Vendor Data", icon: Truck, roles: ["super_admin", "admin", "user"] },
+    ],
+  },
+  {
+    type: "group",
     key: "settings",
     label: "Settings",
     icon: Settings,
@@ -53,6 +73,8 @@ const NAV = [
       { to: "/business-profile", label: "Business Profile", icon: Building2, roles: ["super_admin", "admin"] },
       { to: "/notifications", label: "My Notifications", icon: Bell, roles: ["super_admin", "admin", "user"] },
       { to: "/categories", label: "Expense Categories", icon: Tags, roles: ["super_admin"] },
+      { to: "/product-categories", label: "Product Categories", icon: Package, roles: ["super_admin", "admin"] },
+      { to: "/vendors", label: "Vendors", icon: Truck, roles: ["super_admin", "admin"] },
       { to: "/users", label: "Users", icon: Users, roles: ["super_admin", "admin"] },
       { to: "/modules", label: "Modules", icon: Layers, roles: ["super_admin"] },
       { to: "/audit-logs", label: "Audit Logs", icon: ScrollText, roles: ["super_admin", "admin"] },
@@ -78,7 +100,7 @@ export default function Layout() {
   const navigate = useNavigate();
   const location = useLocation();
   const [collapsed, setCollapsed] = useState(false);
-  const [openGroups, setOpenGroups] = useState({ finance: true, settings: true });
+  const [openGroups, setOpenGroups] = useState({ finance: true, settings: true, inventory: true });
 
   // Ensure the group containing the active route is expanded
   useEffect(() => {

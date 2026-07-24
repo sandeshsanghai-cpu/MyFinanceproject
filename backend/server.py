@@ -296,6 +296,7 @@ async def startup():
     await db.collections.create_index([("date", 1)])
     await db.expenses.create_index([("date", 1)])
     await db.denominations.create_index([("user_id", 1), ("date", 1)])
+    await _ensure_indexes_inv()
 
     # seed super admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@crm.com").lower()
@@ -1436,6 +1437,414 @@ async def _stop_scheduler():
     global _scheduler_task
     if _scheduler_task:
         _scheduler_task.cancel()
+
+
+# ---------- Inventory ----------
+STOCK_TYPES = {"in", "usage", "return"}
+USED_FOR = {"user", "field"}
+
+
+class ProductCategoryIn(BaseModel):
+    name: str
+    status: str = "active"
+
+
+class ProductCategoryUpdate(BaseModel):
+    name: Optional[str] = None
+    status: Optional[str] = None
+
+
+class VendorIn(BaseModel):
+    name: str
+    address: Optional[str] = ""
+    contact: Optional[str] = ""
+    support_contact: Optional[str] = ""
+    email: Optional[str] = ""
+    notes: Optional[str] = ""
+
+
+class VendorUpdate(BaseModel):
+    name: Optional[str] = None
+    address: Optional[str] = None
+    contact: Optional[str] = None
+    support_contact: Optional[str] = None
+    email: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class StockInIn(BaseModel):
+    date: str
+    invoice_no: str
+    vendor_id: str
+    product_name: str
+    category_id: str
+    unit: Optional[str] = "pcs"
+    price_per_unit: float
+    qty: float
+    remarks: Optional[str] = ""
+
+
+class StockUsageIn(BaseModel):
+    date: str
+    product_id: str
+    qty: float
+    serial_no: Optional[str] = ""
+    used_for: str  # "user" | "field"
+    assigned_user_id: Optional[str] = None
+    field_location: Optional[str] = ""
+    remarks: Optional[str] = ""
+
+
+class StockReturnIn(BaseModel):
+    date: str
+    product_id: str
+    qty: float
+    reason: str
+    in_warranty: bool = False
+    remarks: Optional[str] = ""
+
+
+async def _ensure_indexes_inv():
+    await db.product_categories.create_index("name", unique=True)
+    await db.vendors.create_index("name")
+    await db.products.create_index([("name", 1), ("category_id", 1)], unique=True)
+    await db.stock_movements.create_index([("product_id", 1), ("type", 1), ("date", 1)])
+
+
+async def _product_stock_map() -> dict:
+    """Aggregate current & used stock for every product."""
+    pipeline = [
+        {"$group": {"_id": {"pid": "$product_id", "type": "$type"}, "qty": {"$sum": "$qty"}}},
+    ]
+    m = {}
+    async for row in db.stock_movements.aggregate(pipeline):
+        pid = row["_id"]["pid"]
+        t = row["_id"]["type"]
+        d = m.setdefault(pid, {"in": 0.0, "usage": 0.0, "return": 0.0})
+        d[t] = float(row["qty"])
+    return m
+
+
+# ----- Product Categories -----
+@api.get("/product-categories")
+async def pc_list(user: dict = Depends(get_current_user)):
+    docs = await db.product_categories.find({}).sort("name", 1).to_list(1000)
+    return [clean_doc(d) for d in docs]
+
+
+@api.post("/product-categories")
+async def pc_create(body: ProductCategoryIn, user: dict = Depends(require_role("super_admin", "admin"))):
+    if await db.product_categories.find_one({"name": body.name}):
+        raise HTTPException(400, "Category already exists")
+    doc = {"name": body.name.strip(), "status": body.status,
+           "created_at": datetime.now(timezone.utc).isoformat()}
+    res = await db.product_categories.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await audit(user, "create", "product_category", str(res.inserted_id), {"name": body.name})
+    return clean_doc(doc)
+
+
+@api.put("/product-categories/{cid}")
+async def pc_update(cid: str, body: ProductCategoryUpdate,
+                    user: dict = Depends(require_role("super_admin", "admin"))):
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    res = await db.product_categories.update_one({"_id": ObjectId(cid)}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(404, "Not found")
+    await audit(user, "update", "product_category", cid, updates)
+    doc = await db.product_categories.find_one({"_id": ObjectId(cid)})
+    return clean_doc(doc)
+
+
+@api.delete("/product-categories/{cid}")
+async def pc_delete(cid: str, user: dict = Depends(require_role("super_admin"))):
+    if await db.products.find_one({"category_id": cid}):
+        raise HTTPException(400, "Category is in use by products")
+    res = await db.product_categories.delete_one({"_id": ObjectId(cid)})
+    if res.deleted_count == 0:
+        raise HTTPException(404, "Not found")
+    await audit(user, "delete", "product_category", cid, {})
+    return {"ok": True}
+
+
+# ----- Vendors -----
+@api.get("/vendors")
+async def vendor_list(user: dict = Depends(get_current_user)):
+    docs = await db.vendors.find({}).sort("name", 1).to_list(2000)
+    return [clean_doc(d) for d in docs]
+
+
+@api.post("/vendors")
+async def vendor_create(body: VendorIn, user: dict = Depends(require_role("super_admin", "admin"))):
+    doc = {**body.model_dump(), "created_at": datetime.now(timezone.utc).isoformat()}
+    res = await db.vendors.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await audit(user, "create", "vendor", str(res.inserted_id), {"name": body.name})
+    return clean_doc(doc)
+
+
+@api.put("/vendors/{vid}")
+async def vendor_update(vid: str, body: VendorUpdate,
+                        user: dict = Depends(require_role("super_admin", "admin"))):
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    res = await db.vendors.update_one({"_id": ObjectId(vid)}, {"$set": updates})
+    if res.matched_count == 0:
+        raise HTTPException(404, "Not found")
+    await audit(user, "update", "vendor", vid, updates)
+    doc = await db.vendors.find_one({"_id": ObjectId(vid)})
+    return clean_doc(doc)
+
+
+@api.delete("/vendors/{vid}")
+async def vendor_delete(vid: str, user: dict = Depends(require_role("super_admin"))):
+    res = await db.vendors.delete_one({"_id": ObjectId(vid)})
+    if res.deleted_count == 0:
+        raise HTTPException(404, "Not found")
+    await audit(user, "delete", "vendor", vid, {})
+    return {"ok": True}
+
+
+# ----- Products (master + list with computed stock) -----
+@api.get("/products")
+async def product_list(category_id: Optional[str] = None, user: dict = Depends(get_current_user)):
+    q = {}
+    if category_id:
+        q["category_id"] = category_id
+    docs = await db.products.find(q).sort("name", 1).to_list(3000)
+    stock_map = await _product_stock_map()
+    cat_ids = list({d.get("category_id") for d in docs if d.get("category_id")})
+    cats = {}
+    if cat_ids:
+        for c in await db.product_categories.find({"_id": {"$in": [ObjectId(x) for x in cat_ids]}}).to_list(1000):
+            cats[str(c["_id"])] = c.get("name")
+    out = []
+    for d in docs:
+        p = clean_doc(d)
+        s = stock_map.get(p["id"], {"in": 0, "usage": 0, "return": 0})
+        p["current_stock"] = s["in"] - s["usage"] - s["return"]
+        p["used_stock"] = s["usage"]
+        p["in_stock"] = s["in"]
+        p["returned_stock"] = s["return"]
+        p["category_name"] = cats.get(p.get("category_id"), "—")
+        out.append(p)
+    return out
+
+
+# ----- Stock Movements -----
+@api.get("/stock-movements")
+async def sm_list(
+    type: Optional[str] = None,
+    product_id: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    q = {}
+    if type:
+        if type not in STOCK_TYPES:
+            raise HTTPException(400, "Invalid type")
+        q["type"] = type
+    if product_id:
+        q["product_id"] = product_id
+    if date_from or date_to:
+        rng = {}
+        if date_from:
+            rng["$gte"] = parse_date(date_from).isoformat()
+        if date_to:
+            rng["$lt"] = (parse_date(date_to) + timedelta(days=1)).isoformat()
+        q["date"] = rng
+    docs = await db.stock_movements.find(q).sort("date", -1).to_list(3000)
+    # enrich
+    pids = list({d.get("product_id") for d in docs if d.get("product_id")})
+    prods = {}
+    if pids:
+        for p in await db.products.find({"_id": {"$in": [ObjectId(x) for x in pids]}}).to_list(3000):
+            prods[str(p["_id"])] = p
+    cat_ids = list({p.get("category_id") for p in prods.values() if p.get("category_id")})
+    cats = {}
+    if cat_ids:
+        for c in await db.product_categories.find({"_id": {"$in": [ObjectId(x) for x in cat_ids]}}).to_list(1000):
+            cats[str(c["_id"])] = c.get("name")
+    vids = list({d.get("vendor_id") for d in docs if d.get("vendor_id")})
+    vendors = {}
+    if vids:
+        for v in await db.vendors.find({"_id": {"$in": [ObjectId(x) for x in vids]}}).to_list(2000):
+            vendors[str(v["_id"])] = v.get("name")
+    aids = list({d.get("assigned_user_id") for d in docs if d.get("assigned_user_id")})
+    ausers = {}
+    if aids:
+        for u in await db.users.find({"_id": {"$in": [ObjectId(x) for x in aids]}}).to_list(2000):
+            ausers[str(u["_id"])] = u.get("name")
+    out = []
+    for d in docs:
+        m = clean_doc(d)
+        p = prods.get(m.get("product_id"))
+        m["product_name"] = (p or {}).get("name", "—")
+        m["category_name"] = cats.get((p or {}).get("category_id"), "—")
+        if m.get("vendor_id"):
+            m["vendor_name"] = vendors.get(m["vendor_id"], "—")
+        if m.get("assigned_user_id"):
+            m["assigned_user_name"] = ausers.get(m["assigned_user_id"], "—")
+        out.append(m)
+    return out
+
+
+async def _get_or_create_product(name: str, category_id: str, unit: str = "pcs") -> dict:
+    name = (name or "").strip()
+    if not name:
+        raise HTTPException(400, "Product name required")
+    doc = await db.products.find_one({"name": name, "category_id": category_id})
+    if doc:
+        return doc
+    doc = {"name": name, "category_id": category_id, "unit": unit,
+           "created_at": datetime.now(timezone.utc).isoformat()}
+    res = await db.products.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    return doc
+
+
+@api.post("/stock-in")
+async def stock_in(body: StockInIn, user: dict = Depends(get_current_user)):
+    if not await db.product_categories.find_one({"_id": ObjectId(body.category_id)}):
+        raise HTTPException(400, "Invalid category")
+    if not await db.vendors.find_one({"_id": ObjectId(body.vendor_id)}):
+        raise HTTPException(400, "Invalid vendor")
+    dt = parse_date(body.date)
+    product = await _get_or_create_product(body.product_name, body.category_id, body.unit or "pcs")
+    total = float(body.price_per_unit) * float(body.qty)
+    doc = {
+        "type": "in",
+        "date": dt.isoformat(),
+        "product_id": str(product["_id"]),
+        "vendor_id": body.vendor_id,
+        "invoice_no": body.invoice_no,
+        "price_per_unit": float(body.price_per_unit),
+        "qty": float(body.qty),
+        "total": total,
+        "unit": body.unit or "pcs",
+        "remarks": body.remarks or "",
+        "created_by": user["id"],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    res = await db.stock_movements.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await audit(user, "create", "stock_in", str(res.inserted_id), {"product": product["name"], "qty": body.qty})
+    return clean_doc(doc)
+
+
+@api.post("/stock-usage")
+async def stock_usage(body: StockUsageIn, user: dict = Depends(get_current_user)):
+    if body.used_for not in USED_FOR:
+        raise HTTPException(400, "used_for must be 'user' or 'field'")
+    product = await db.products.find_one({"_id": ObjectId(body.product_id)})
+    if not product:
+        raise HTTPException(400, "Invalid product")
+    # optional stock guard
+    smap = await _product_stock_map()
+    s = smap.get(body.product_id, {"in": 0, "usage": 0, "return": 0})
+    available = s["in"] - s["usage"] - s["return"]
+    if body.qty > available + 1e-9:
+        raise HTTPException(400, f"Only {available:g} available in stock")
+    dt = parse_date(body.date)
+    doc = {
+        "type": "usage",
+        "date": dt.isoformat(),
+        "product_id": body.product_id,
+        "qty": float(body.qty),
+        "serial_no": body.serial_no or "",
+        "used_for": body.used_for,
+        "assigned_user_id": body.assigned_user_id or None,
+        "field_location": body.field_location or "",
+        "remarks": body.remarks or "",
+        "created_by": user["id"],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    res = await db.stock_movements.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await audit(user, "create", "stock_usage", str(res.inserted_id), {"product": product["name"], "qty": body.qty})
+    return clean_doc(doc)
+
+
+@api.post("/stock-return")
+async def stock_return(body: StockReturnIn, user: dict = Depends(get_current_user)):
+    product = await db.products.find_one({"_id": ObjectId(body.product_id)})
+    if not product:
+        raise HTTPException(400, "Invalid product")
+    dt = parse_date(body.date)
+    doc = {
+        "type": "return",
+        "date": dt.isoformat(),
+        "product_id": body.product_id,
+        "qty": float(body.qty),
+        "reason": body.reason,
+        "in_warranty": bool(body.in_warranty),
+        "remarks": body.remarks or "",
+        "created_by": user["id"],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    res = await db.stock_movements.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await audit(user, "create", "stock_return", str(res.inserted_id), {"product": product["name"], "qty": body.qty, "reason": body.reason})
+    return clean_doc(doc)
+
+
+@api.delete("/stock-movements/{mid}")
+async def sm_delete(mid: str, user: dict = Depends(require_role("super_admin", "admin"))):
+    res = await db.stock_movements.delete_one({"_id": ObjectId(mid)})
+    if res.deleted_count == 0:
+        raise HTTPException(404, "Not found")
+    await audit(user, "delete", "stock_movement", mid, {})
+    return {"ok": True}
+
+
+@api.get("/inventory/dashboard")
+async def inv_dashboard(user: dict = Depends(get_current_user)):
+    products = await db.products.find({}).to_list(3000)
+    stock_map = await _product_stock_map()
+    cats = {}
+    for c in await db.product_categories.find({}).to_list(1000):
+        cats[str(c["_id"])] = c.get("name")
+
+    total_current = 0.0
+    total_used = 0.0
+    total_in = 0.0
+    total_returned = 0.0
+    by_category = {}
+    per_product = []
+    for p in products:
+        pid = str(p["_id"])
+        s = stock_map.get(pid, {"in": 0, "usage": 0, "return": 0})
+        current = s["in"] - s["usage"] - s["return"]
+        used = s["usage"]
+        total_current += current
+        total_used += used
+        total_in += s["in"]
+        total_returned += s["return"]
+        cat = cats.get(p.get("category_id"), "Uncategorized")
+        c = by_category.setdefault(cat, {"current": 0, "used": 0, "products": 0})
+        c["current"] += current
+        c["used"] += used
+        c["products"] += 1
+        per_product.append({
+            "id": pid, "name": p.get("name"),
+            "category": cat, "current_stock": current, "used_stock": used,
+            "unit": p.get("unit", "pcs"),
+        })
+    per_product.sort(key=lambda x: x["current_stock"])
+    low_stock = [x for x in per_product if x["current_stock"] <= 5][:10]
+    top_used = sorted(per_product, key=lambda x: -x["used_stock"])[:8]
+    return {
+        "total_current": total_current,
+        "total_used": total_used,
+        "total_in": total_in,
+        "total_returned": total_returned,
+        "product_count": len(products),
+        "vendor_count": await db.vendors.count_documents({}),
+        "category_count": await db.product_categories.count_documents({}),
+        "by_category": [{"name": k, **v} for k, v in by_category.items()],
+        "low_stock": low_stock,
+        "top_used": top_used,
+    }
 
 
 # ---------- Root ----------
