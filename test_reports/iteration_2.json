@@ -1,0 +1,48 @@
+{
+  "summary": "Iteration 2 testing complete for Role-Based CRM. New features tested: (a) Expense payment_mode field with 4 valid modes + default Cash + invalid rejection + PUT update + cross-user 403; (b) /api/daily-sheet new fields expense_mode_wise and cash_expense; (c) new /api/daily-sheet/pdf endpoint returns valid PDF (>3KB) with correct content-type, ₹ symbol via FreeSans, extracted text containing 'Daily Collection Sheet', 'CASH RECONCILIATION' and TALLIED/EXCESS/SHORT; (d) full reconciliation math scenario end-to-end. Regression smoke: login, collection with customer_name+invoice_date, reports/pdf, audit logs, WhatsApp share stub. 52/52 backend tests pass (previous 35 + 17 new). Frontend Playwright: layout is grid-cols-2 with Denomination LEFT and Reconciliation RIGHT, [data-testid=sheet-pdf-btn] downloads a 26KB PDF, expense-mode-select has all 4 options and Mode column present in table, and Reconciliation card shows 'Cash Coll (₹X) − Cash Exp (₹Y)' with Expected = cash_collection - cash_expense (verified 6800 − 499.50 = 6300.50).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/collections", "issue": "customer_name is now a REQUIRED field on CollectionIn (was optional/absent in iteration_1). Requests without it return Pydantic 422. Not a bug (matches spec), but note: existing test_crm_api.py collection tests had to be updated. Any external client still POSTing the old shape will break — worth documenting in API changelog."},
+      {"endpoint": "seed_admin", "issue": "still uses $setOnInsert, so ADMIN_PASSWORD changes in .env do NOT propagate to existing admin (carried over from iteration_1)."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Radix Dialogs (Expenses, Collections, WhatsApp, Users, Categories)", "issues": ["Still emitting a11y warning: 'Missing Description or aria-describedby={undefined} for DialogContent'. Carried over from iteration_1 — add <DialogDescription> to each DialogContent."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_crm_api.py",
+    "/app/backend/tests/test_new_features.py",
+    "/app/test_reports/pytest/pytest_results.xml",
+    "/app/test_reports/pytest/pytest_new_features.xml"
+  ],
+  "action_items": [
+    "(Optional) Add <DialogDescription> to all Radix DialogContent components to silence a11y warnings.",
+    "(Optional) Document the new REQUIRED customer_name field on POST /api/collections in the API changelog — this is a breaking change vs iteration_1.",
+    "(Optional) Fix seed_admin to update password_hash when ADMIN_PASSWORD in .env changes (currently only $setOnInsert)."
+  ],
+  "critical_code_review_comments": [
+    "server.py line 969: daily_sheet_pdf(date, user) awaits the daily_sheet dependency-decorated coroutine directly. It works because FastAPI dependency injection doesn't rewrite the function signature, but this coupling is fragile — extract a plain async helper _compute_daily_sheet(date, user) called by both endpoints.",
+    "server.py:33-35: FreeSans TTF registration is wrapped in a bare try/except that would silently fall back to Helvetica (no ₹ glyph). Confirmed FreeSans present at /usr/share/fonts/truetype/freefont/FreeSans.ttf; add an explicit assertion or fail-fast log on registration failure.",
+    "PAYMENT_MODES is a set on line 56; validation uses `not in PAYMENT_MODES` which is O(1) — good. Consider making it a Pydantic Literal type on the models for auto-generated 422 errors instead of manual 400.",
+    "expense_mode_wise on daily-sheet does NOT include a Cash entry when there are no cash expenses (dict starts empty). Frontend uses `.get('Cash', 0)` so it works, but consider always initializing all 4 modes to 0 for a stable schema.",
+    "server.py line 974: denom_total = sum(int(k) * int(v) ...) — int(v) truncates fractional counts. Denomination counts are always integers so fine, but v arrives as str from Pydantic ExpenseUpdate-style body; ensure Denominations model coerces cleanly (currently works)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_new_features.py (created — 17 new tests)",
+    "/app/backend/tests/test_crm_api.py (updated 2 collection tests to include now-required customer_name field)",
+    "/app/test_reports/pytest/pytest_results.xml (regenerated — 52/52 pass)",
+    "/app/test_reports/pytest/pytest_new_features.xml"
+  ],
+  "success_rate": {"backend": "100% (52/52)", "frontend": "100% of critical flows verified"},
+  "test_credentials": "Super Admin admin@crm.com / Admin@123 (seeded from backend/.env).",
+  "seed_data_creation": "Backend tests create TEST_ prefixed users/categories/collections/expenses and delete them in teardown. Playwright test created one Cash expense (₹77 'UI TEST Cash exp today') on Expenses page — cleaned up via API after run. Denominations for admin on today's date were saved during the reconciliation-math test and NOT cleaned (harmless — overwritten on next save).",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Two backend test files now exist: (1) /app/backend/tests/test_crm_api.py — iteration_1 regression suite (updated for required customer_name); (2) /app/backend/tests/test_new_features.py — iteration_2 features (expense payment_mode + daily-sheet mode-split + daily-sheet PDF + reconciliation math + regression smoke). Both live under pytest.ini with `-n 2 --dist loadscope`. REACT_APP_BACKEND_URL must be exported before running. pypdf was installed via pip for PDF text extraction. If iteration_3 adds new required fields on any model, update the corresponding regression payloads. Reconciliation-math test uses baseline-tolerant assertions (>= our seeded amount) to survive parallel test workers.",
+  "rca of the issue": "N/A — no blocking issues found. Minor items above are cosmetic / optional hardening."
+}

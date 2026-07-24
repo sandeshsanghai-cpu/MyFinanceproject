@@ -12,7 +12,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { Printer, Save, MessageCircle, Loader2, CheckCircle2, AlertTriangle, TrendingUp } from "lucide-react";
+import { Printer, Save, MessageCircle, Loader2, CheckCircle2, AlertTriangle, TrendingUp, Download } from "lucide-react";
 
 const DENOMINATIONS = [500, 200, 100, 50, 20, 10];
 const CASH_MODE = "Cash";
@@ -65,6 +65,21 @@ export default function DailySheet() {
     }
   };
 
+  const downloadPdf = async () => {
+    try {
+      const resp = await API.get("/daily-sheet/pdf", { params: { date }, responseType: "blob" });
+      const url = window.URL.createObjectURL(new Blob([resp.data]));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `daily_sheet_${date}.pdf`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+      toast.success("PDF downloaded");
+    } catch (e) {
+      toast.error(formatApiError(e));
+    }
+  };
+
   const denomTotal = useMemo(
     () => DENOMINATIONS.reduce((s, d) => s + d * (Number(counts[d]) || 0), 0),
     [counts]
@@ -75,14 +90,8 @@ export default function DailySheet() {
     if (!data) return [];
     const groups = {};
     for (const e of data.expenses || []) {
-      const key = e.category_id || "uncat";
-      const name =
-        (data.expenses.find((x) => x.category_id === key) && (data.expenses.find((x) => x.category_id === key).category_name)) ||
-        "Uncategorized";
-      // fallback: category_wise map has names by name; recompute name via matching first entry
-      const fallbackName = (Object.keys(data.category_wise || {})[0] === undefined) ? "Uncategorized" : null;
-      const label = name || fallbackName || "Uncategorized";
-      if (!groups[key]) groups[key] = { name: label, items: [], total: 0 };
+      const key = e.category_name || "Uncategorized";
+      if (!groups[key]) groups[key] = { name: key, items: [], total: 0 };
       groups[key].items.push(e);
       groups[key].total += e.amount;
     }
@@ -98,6 +107,7 @@ export default function DailySheet() {
   }
 
   const cashCollection = data.mode_wise?.[CASH_MODE] || 0;
+  const cashExpense = data.cash_expense || 0;
   const otherTotals = OTHER_MODES.reduce((acc, m) => {
     acc[m] = data.mode_wise?.[m] || 0;
     return acc;
@@ -106,8 +116,8 @@ export default function DailySheet() {
   const totalCollection = data.total_collection;
   const totalExpense = data.total_expense;
   const netBalance = totalCollection - totalExpense;
-  // Expected cash-in-hand = cash collections − all cash-outflow expenses
-  const expectedCash = cashCollection - totalExpense;
+  // Expected cash-in-hand = Cash collections − Cash-paid expenses only
+  const expectedCash = cashCollection - cashExpense;
   const diff = denomTotal - expectedCash;
   let diffStatus = "correct";
   if (diff > 0.001) diffStatus = "excess";
@@ -134,6 +144,9 @@ export default function DailySheet() {
               </Button>
               <Button variant="outline" onClick={saveDenom} disabled={saving} data-testid="save-denom-btn">
                 <Save className="w-4 h-4 mr-1" /> Save
+              </Button>
+              <Button variant="outline" onClick={downloadPdf} data-testid="sheet-pdf-btn">
+                <Download className="w-4 h-4 mr-1" /> PDF
               </Button>
               <Button onClick={() => window.print()} className="bg-[#002FA7] hover:bg-[#002FA7]/90" data-testid="print-sheet-btn">
                 <Printer className="w-4 h-4 mr-1" /> Print
@@ -322,90 +335,100 @@ export default function DailySheet() {
           </div>
         </div>
 
-        {/* Section: Denominations + Reconciliation */}
-        <div className="mb-4">
-          <div className="font-heading font-semibold text-zinc-950 mb-2">Cash Denomination</div>
-          <div className="border border-zinc-200 rounded-md overflow-hidden">
-            <table className="w-full text-sm">
-              <thead className="bg-zinc-50 text-zinc-500 uppercase text-xs tracking-wider">
-                <tr>
-                  <th className="text-left px-3 py-2">Denomination</th>
-                  <th className="text-center px-3 py-2 w-32">Count</th>
-                  <th className="text-right px-3 py-2 w-32">Total</th>
-                </tr>
-              </thead>
-              <tbody>
-                {DENOMINATIONS.map((d) => (
-                  <tr key={d} className="border-t border-zinc-200">
-                    <td className="px-3 py-2 font-mono-num">₹ {d}</td>
-                    <td className="px-3 py-2 text-center">
-                      <div className="print:hidden">
-                        <Input
-                          type="number"
-                          min="0"
-                          value={counts[d] ?? 0}
-                          onChange={(e) => setCounts({ ...counts, [d]: e.target.value })}
-                          className="w-24 mx-auto text-center h-8"
-                          data-testid={`denom-input-${d}`}
-                        />
-                      </div>
-                      <span className="hidden print:inline font-mono-num">{counts[d] ?? 0}</span>
+        {/* Section: Denominations (left) + Reconciliation (right) */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+          {/* Denominations — left */}
+          <div>
+            <div className="font-heading font-semibold text-zinc-950 mb-2">Cash Denomination</div>
+            <div className="border border-zinc-200 rounded-md overflow-hidden">
+              <table className="w-full text-sm">
+                <thead className="bg-zinc-50 text-zinc-500 uppercase text-[10px] tracking-wider">
+                  <tr>
+                    <th className="text-left px-2 py-1.5">Denom</th>
+                    <th className="text-center px-2 py-1.5 w-20">Count</th>
+                    <th className="text-right px-2 py-1.5">Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {DENOMINATIONS.map((d) => (
+                    <tr key={d} className="border-t border-zinc-200">
+                      <td className="px-2 py-1.5 font-mono-num">₹ {d}</td>
+                      <td className="px-2 py-1 text-center">
+                        <div className="print:hidden">
+                          <Input
+                            type="number"
+                            min="0"
+                            value={counts[d] ?? 0}
+                            onChange={(e) => setCounts({ ...counts, [d]: e.target.value })}
+                            className="w-16 mx-auto text-center h-7 text-sm"
+                            data-testid={`denom-input-${d}`}
+                          />
+                        </div>
+                        <span className="hidden print:inline font-mono-num">{counts[d] ?? 0}</span>
+                      </td>
+                      <td className="px-2 py-1.5 text-right font-mono-num text-xs">
+                        {rupee(d * (Number(counts[d]) || 0))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-zinc-300 bg-zinc-50">
+                    <td className="px-2 py-1.5 font-semibold text-xs" colSpan={2}>
+                      Denom Total
                     </td>
-                    <td className="px-3 py-2 text-right font-mono-num">
-                      {rupee(d * (Number(counts[d]) || 0))}
+                    <td className="px-2 py-1.5 text-right font-mono-num font-semibold text-sm" data-testid="denom-total">
+                      {rupee(denomTotal)}
                     </td>
                   </tr>
-                ))}
-              </tbody>
-              <tfoot>
-                <tr className="border-t-2 border-zinc-300 bg-zinc-50">
-                  <td className="px-3 py-2 font-semibold" colSpan={2}>
-                    Cash Denomination Total
-                  </td>
-                  <td className="px-3 py-2 text-right font-mono-num font-semibold" data-testid="denom-total">
-                    {rupee(denomTotal)}
-                  </td>
-                </tr>
-              </tfoot>
-            </table>
+                </tfoot>
+              </table>
+            </div>
           </div>
-        </div>
 
-        {/* Reconciliation card */}
-        <div className={`border rounded-md p-4 mb-6 ${diffToneCls}`} data-testid="reconciliation-card">
-          <div className="flex items-center gap-2 mb-2">
-            {diffStatus === "correct" ? (
-              <CheckCircle2 className="w-4 h-4" />
-            ) : diffStatus === "excess" ? (
-              <TrendingUp className="w-4 h-4" />
-            ) : (
-              <AlertTriangle className="w-4 h-4" />
-            )}
-            <div className="font-heading font-semibold uppercase text-xs tracking-widest">
-              Cash Reconciliation
-            </div>
-          </div>
-          <div className="grid grid-cols-3 gap-3 text-sm">
-            <div>
-              <div className="text-xs text-current/70">Expected</div>
-              <div className="font-mono-num font-semibold">{rupee(expectedCash)}</div>
-            </div>
-            <div>
-              <div className="text-xs text-current/70">Counted (Denom)</div>
-              <div className="font-mono-num font-semibold">{rupee(denomTotal)}</div>
-            </div>
-            <div>
-              <div className="text-xs text-current/70">Difference</div>
-              <div className="font-mono-num font-semibold" data-testid="reconciliation-diff">
-                {diff > 0 ? "+" : ""}
-                {rupee(Math.abs(diff) < 0.005 ? 0 : diff)}
+          {/* Reconciliation card — right */}
+          <div>
+            <div className="font-heading font-semibold text-zinc-950 mb-2">Cash Reconciliation</div>
+            <div className={`border rounded-md p-4 ${diffToneCls}`} data-testid="reconciliation-card">
+              <div className="flex items-center gap-2 mb-3">
+                {diffStatus === "correct" ? (
+                  <CheckCircle2 className="w-4 h-4" />
+                ) : diffStatus === "excess" ? (
+                  <TrendingUp className="w-4 h-4" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4" />
+                )}
+                <div className="font-heading font-semibold uppercase text-xs tracking-widest">Status</div>
+              </div>
+              <div className="space-y-2 text-sm">
+                <div className="flex items-center justify-between">
+                  <span className="text-current/70 text-xs uppercase tracking-wider">Expected</span>
+                  <span className="font-mono-num font-semibold">{rupee(expectedCash)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-current/70 text-xs uppercase tracking-wider">Counted</span>
+                  <span className="font-mono-num font-semibold">{rupee(denomTotal)}</span>
+                </div>
+                <div className="flex items-center justify-between border-t border-current/20 pt-2">
+                  <span className="text-current/70 text-xs uppercase tracking-wider">Difference</span>
+                  <span className="font-mono-num font-semibold" data-testid="reconciliation-diff">
+                    {diff > 0 ? "+" : ""}
+                    {rupee(Math.abs(diff) < 0.005 ? 0 : diff)}
+                  </span>
+                </div>
+              </div>
+              <div
+                className="mt-4 text-sm font-semibold uppercase tracking-widest text-center py-2 border border-current/30 rounded"
+                data-testid="reconciliation-status"
+              >
+                {diffStatus === "correct" && "✓ Tallied — Cash matches"}
+                {diffStatus === "excess" && `▲ Excess by ${rupee(diff)}`}
+                {diffStatus === "short" && `▼ Short by ${rupee(Math.abs(diff))}`}
+              </div>
+              <div className="mt-3 text-xs text-current/60 font-mono-num">
+                Cash Coll ({rupee(cashCollection)}) − Cash Exp ({rupee(cashExpense)})
               </div>
             </div>
-          </div>
-          <div className="mt-3 text-sm font-medium uppercase tracking-widest" data-testid="reconciliation-status">
-            {diffStatus === "correct" && "✓ Tallied — Cash matches expected"}
-            {diffStatus === "excess" && `▲ Excess by ${rupee(diff)}`}
-            {diffStatus === "short" && `▼ Short by ${rupee(Math.abs(diff))}`}
           </div>
         </div>
 

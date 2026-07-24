@@ -229,7 +229,8 @@ class TestCollections:
 
     def test_create_own_collection_as_user(self, created_admin_and_user):
         tok = created_admin_and_user["user_user"]["token"]
-        payload = {"date": TODAY, "amount": 1000.50, "payment_mode": "Cash", "remarks": "TEST"}
+        payload = {"date": TODAY, "amount": 1000.50, "payment_mode": "Cash",
+                   "customer_name": "TEST Customer", "invoice_date": TODAY, "remarks": "TEST"}
         r = requests.post(f"{API}/collections", json=payload, headers=_h(tok), timeout=15)
         assert r.status_code == 200, r.text
         data = r.json()
@@ -239,7 +240,8 @@ class TestCollections:
 
     def test_invalid_payment_mode(self, created_admin_and_user):
         tok = created_admin_and_user["user_user"]["token"]
-        payload = {"date": TODAY, "amount": 10, "payment_mode": "Crypto"}
+        payload = {"date": TODAY, "amount": 10, "payment_mode": "Crypto",
+                   "customer_name": "TEST Bad Mode"}
         r = requests.post(f"{API}/collections", json=payload, headers=_h(tok), timeout=15)
         assert r.status_code == 400
 

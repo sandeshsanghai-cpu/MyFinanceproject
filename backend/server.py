@@ -24,7 +24,19 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+
+# Register a font that supports the ₹ (U+20B9) glyph
+try:
+    pdfmetrics.registerFont(TTFont("Rupee", "/usr/share/fonts/truetype/freefont/FreeSans.ttf"))
+    pdfmetrics.registerFont(TTFont("Rupee-Bold", "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"))
+    RUPEE_FONT = "Rupee"
+    RUPEE_FONT_BOLD = "Rupee-Bold"
+except Exception:
+    RUPEE_FONT = "Helvetica"
+    RUPEE_FONT_BOLD = "Helvetica-Bold"
 
 # ---------- MongoDB ----------
 mongo_url = os.environ['MONGO_URL']
@@ -220,6 +232,7 @@ class ExpenseIn(BaseModel):
     date: str
     category_id: str
     amount: float
+    payment_mode: str = "Cash"
     description: Optional[str] = ""
 
 
@@ -227,6 +240,7 @@ class ExpenseUpdate(BaseModel):
     date: Optional[str] = None
     category_id: Optional[str] = None
     amount: Optional[float] = None
+    payment_mode: Optional[str] = None
     description: Optional[str] = None
 
 
@@ -634,17 +648,20 @@ async def create_expense(body: ExpenseIn, user: dict = Depends(get_current_user)
     cat = await db.expense_categories.find_one({"_id": ObjectId(body.category_id)})
     if not cat:
         raise HTTPException(400, "Invalid category")
+    if body.payment_mode not in PAYMENT_MODES:
+        raise HTTPException(400, "Invalid payment mode")
     dt = parse_date(body.date)
     doc = {
         "user_id": user["id"], "date": dt.isoformat(),
         "category_id": body.category_id,
         "amount": float(body.amount),
+        "payment_mode": body.payment_mode,
         "description": body.description or "",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     res = await db.expenses.insert_one(doc)
     doc["_id"] = res.inserted_id
-    await audit(user, "create", "expense", str(res.inserted_id), {"amount": body.amount})
+    await audit(user, "create", "expense", str(res.inserted_id), {"amount": body.amount, "mode": body.payment_mode})
     return clean_doc(doc)
 
 
@@ -660,6 +677,8 @@ async def update_expense(eid: str, body: ExpenseUpdate, user: dict = Depends(get
         updates["date"] = parse_date(updates["date"]).isoformat()
     if "amount" in updates:
         updates["amount"] = float(updates["amount"])
+    if "payment_mode" in updates and updates["payment_mode"] not in PAYMENT_MODES:
+        raise HTTPException(400, "Invalid payment mode")
     await db.expenses.update_one({"_id": ObjectId(eid)}, {"$set": updates})
     await audit(user, "update", "expense", eid, updates)
     doc = await db.expenses.find_one({"_id": ObjectId(eid)})
@@ -753,6 +772,10 @@ async def daily_sheet(date: str, user: dict = Depends(get_current_user)):
     mode_wise = {}
     for d in cols:
         mode_wise[d["payment_mode"]] = mode_wise.get(d["payment_mode"], 0) + d["amount"]
+    expense_mode_wise = {}
+    for d in exps:
+        m = d.get("payment_mode", "Cash")
+        expense_mode_wise[m] = expense_mode_wise.get(m, 0) + d["amount"]
     # categorize expenses
     cat_ids = list({d.get("category_id") for d in exps if d.get("category_id")})
     cat_names = {}
@@ -767,16 +790,26 @@ async def daily_sheet(date: str, user: dict = Depends(get_current_user)):
     denom = await db.denominations.find_one({"user_id": user["id"], "date": date})
     counts = denom["counts"] if denom else {str(d): 0 for d in DENOMINATIONS}
 
+    # enrich expenses with category_name
+    exp_out = []
+    for d in exps:
+        e = clean_doc(d)
+        e["category_name"] = cat_names.get(e.get("category_id"), "Uncategorized")
+        e.setdefault("payment_mode", "Cash")
+        exp_out.append(e)
+
     return {
         "date": date,
         "user": {"id": user["id"], "name": user["name"]},
         "total_collection": sum(d["amount"] for d in cols),
         "total_expense": sum(d["amount"] for d in exps),
         "mode_wise": mode_wise,
+        "expense_mode_wise": expense_mode_wise,
+        "cash_expense": expense_mode_wise.get("Cash", 0),
         "category_wise": cat_wise,
         "denominations": counts,
         "collections": [clean_doc(d) for d in cols],
-        "expenses": [clean_doc(d) for d in exps],
+        "expenses": exp_out,
     }
 
 
@@ -843,7 +876,34 @@ async def reports(
 
 
 def _rupee(n: float) -> str:
-    return f"Rs. {n:,.2f}"
+    return f"\u20b9{n:,.2f}"
+
+
+def _base_styles():
+    styles = getSampleStyleSheet()
+    styles["Normal"].fontName = RUPEE_FONT
+    styles["Heading1"].fontName = RUPEE_FONT_BOLD
+    styles["Heading2"].fontName = RUPEE_FONT_BOLD
+    styles["Heading3"].fontName = RUPEE_FONT_BOLD
+    return styles
+
+
+def _table_style(header_bg="#002FA7", header_fg="white"):
+    return TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(header_bg)),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#ffffff") if header_fg == "white" else colors.HexColor(header_fg)),
+        ("FONTNAME", (0, 0), (-1, 0), RUPEE_FONT_BOLD),
+        ("FONTNAME", (0, 1), (-1, -1), RUPEE_FONT),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#e5e7eb")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f9fafb")]),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ALIGN", (-1, 0), (-1, -1), "RIGHT"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ])
 
 
 @api.get("/reports/pdf")
@@ -857,9 +917,11 @@ async def report_pdf(
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=18 * mm, bottomMargin=18 * mm,
                             leftMargin=15 * mm, rightMargin=15 * mm)
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle("title", parent=styles["Heading1"], fontSize=18, textColor=colors.HexColor("#002FA7"))
-    subtitle = ParagraphStyle("sub", parent=styles["Normal"], fontSize=10, textColor=colors.HexColor("#71717a"))
+    styles = _base_styles()
+    title_style = ParagraphStyle("title", parent=styles["Heading1"], fontSize=18,
+                                 fontName=RUPEE_FONT_BOLD, textColor=colors.HexColor("#002FA7"))
+    subtitle = ParagraphStyle("sub", parent=styles["Normal"], fontSize=10,
+                              fontName=RUPEE_FONT, textColor=colors.HexColor("#71717a"))
     story = []
     story.append(Paragraph("CRM Finance Report", title_style))
     story.append(Paragraph(f"Period: {date_from} to {date_to} &nbsp;•&nbsp; Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}", subtitle))
@@ -867,16 +929,7 @@ async def report_pdf(
 
     def build_table(header, rows):
         t = Table([header] + rows, repeatRows=1)
-        t.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#002FA7")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, -1), 9),
-            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#e5e7eb")),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f9fafb")]),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("ALIGN", (-1, 0), (-1, -1), "RIGHT"),
-        ]))
+        t.setStyle(_table_style())
         return t
 
     if kind in ("collection", "combined"):
@@ -900,12 +953,253 @@ async def report_pdf(
     if kind == "combined":
         story.append(Paragraph(
             f"<b>Net Balance:</b> {_rupee(data.get('net', 0))}",
-            ParagraphStyle("net", parent=styles["Normal"], fontSize=13, textColor=colors.HexColor("#059669"))
+            ParagraphStyle("net", parent=styles["Normal"], fontSize=13,
+                           fontName=RUPEE_FONT_BOLD, textColor=colors.HexColor("#059669"))
         ))
 
     doc.build(story)
     buf.seek(0)
     fname = f"report_{date_from}_to_{date_to}.pdf"
+    return StreamingResponse(buf, media_type="application/pdf",
+                             headers={"Content-Disposition": f"attachment; filename={fname}"})
+
+
+@api.get("/daily-sheet/pdf")
+async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
+    data = await daily_sheet(date, user)  # type: ignore
+
+    cash_collection = data["mode_wise"].get("Cash", 0)
+    cash_expense = data.get("cash_expense", 0)
+    expected_cash = cash_collection - cash_expense
+    denom_total = sum(int(k) * int(v) for k, v in (data.get("denominations") or {}).items())
+    diff = denom_total - expected_cash
+    status = "TALLIED" if abs(diff) < 0.005 else ("EXCESS" if diff > 0 else "SHORT")
+    other_modes = ["UPI", "Bank Transfer", "Card"]
+
+    buf = io.BytesIO()
+    pdf = SimpleDocTemplate(buf, pagesize=A4, topMargin=15 * mm, bottomMargin=15 * mm,
+                            leftMargin=12 * mm, rightMargin=12 * mm, title=f"Daily Sheet {date}")
+    styles = _base_styles()
+    h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=16,
+                        fontName=RUPEE_FONT_BOLD, textColor=colors.HexColor("#09090b"))
+    h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=11,
+                        fontName=RUPEE_FONT_BOLD, textColor=colors.HexColor("#09090b"),
+                        spaceBefore=6, spaceAfter=4)
+    small = ParagraphStyle("small", parent=styles["Normal"], fontSize=9,
+                           fontName=RUPEE_FONT, textColor=colors.HexColor("#71717a"))
+
+    story = []
+    # Header
+    header_tbl = Table(
+        [[
+            Paragraph("Daily Collection Sheet", h1),
+            Paragraph(f"<b>{data['user']['name']}</b><br/><font size=8 color='#71717a'>{date}</font>",
+                      ParagraphStyle("hr", parent=styles["Normal"], fontName=RUPEE_FONT, alignment=2)),
+        ]],
+        colWidths=[110 * mm, 70 * mm],
+    )
+    header_tbl.setStyle(TableStyle([
+        ("LINEBELOW", (0, 0), (-1, -1), 1.5, colors.HexColor("#09090b")),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(header_tbl)
+    story.append(Spacer(1, 8))
+
+    # Collections table
+    story.append(Paragraph("Collections", h2))
+    rows = [["#", "Customer / Party", "Invoice Date", "Mode", "Remarks", "Amount"]]
+    for i, c in enumerate(data.get("collections", []), 1):
+        rows.append([
+            str(i),
+            c.get("customer_name") or "-",
+            (c.get("invoice_date") or c["date"])[:10],
+            c.get("payment_mode", ""),
+            (c.get("remarks") or "-")[:60],
+            _rupee(c["amount"]),
+        ])
+    if len(rows) == 1:
+        rows.append(["", "No collections recorded", "", "", "", ""])
+    rows.append(["", "", "", "", "TOTAL", _rupee(data["total_collection"])])
+    t = Table(rows, colWidths=[8 * mm, 55 * mm, 22 * mm, 22 * mm, 45 * mm, 30 * mm], repeatRows=1)
+    ts = _table_style()
+    ts.add("FONTNAME", (0, -1), (-1, -1), RUPEE_FONT_BOLD)
+    ts.add("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f4f4f5"))
+    t.setStyle(ts)
+    story.append(t)
+
+    # Mode-wise summary strip
+    story.append(Spacer(1, 6))
+    strip_rows = [["Cash", "UPI", "Bank Transfer", "Card"],
+                  [_rupee(data["mode_wise"].get(m, 0)) for m in ["Cash", "UPI", "Bank Transfer", "Card"]]]
+    strip = Table(strip_rows, colWidths=[45 * mm] * 4)
+    strip.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (-1, 0), RUPEE_FONT),
+        ("FONTNAME", (0, 1), (-1, 1), RUPEE_FONT_BOLD),
+        ("FONTSIZE", (0, 0), (-1, 0), 8),
+        ("FONTSIZE", (0, 1), (-1, 1), 10),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#71717a")),
+        ("BOX", (0, 0), (0, -1), 0.6, colors.HexColor("#10B981")),
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#ecfdf5")),
+        ("BOX", (1, 0), (-1, -1), 0.3, colors.HexColor("#e5e7eb")),
+        ("ALIGN", (0, 0), (-1, -1), "LEFT"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(strip)
+
+    # Expenses (category-wise)
+    story.append(Spacer(1, 10))
+    story.append(Paragraph("Expenses (Category-wise)", h2))
+    exp_rows = [["Category / Description", "Mode", "Amount"]]
+    # group by category
+    groups = {}
+    for e in data.get("expenses", []):
+        key = e.get("category_name", "Uncategorized")
+        groups.setdefault(key, []).append(e)
+    if not groups:
+        exp_rows.append(["No expenses recorded", "", ""])
+    for cat, items in groups.items():
+        subtotal = sum(x["amount"] for x in items)
+        exp_rows.append([f"{cat}", "", _rupee(subtotal)])
+        for e in items:
+            exp_rows.append([
+                f"    {e.get('description') or '(no remark)'}",
+                e.get("payment_mode", "Cash"),
+                _rupee(e["amount"]),
+            ])
+    exp_rows.append(["TOTAL EXPENSES", "", _rupee(data["total_expense"])])
+    et = Table(exp_rows, colWidths=[125 * mm, 25 * mm, 32 * mm], repeatRows=1)
+    ets = _table_style()
+    # highlight category rows
+    for i, row in enumerate(exp_rows):
+        if i == 0:
+            continue
+        if row[0] and not row[0].startswith("    ") and row[0] != "TOTAL EXPENSES" and row[0] != "No expenses recorded":
+            ets.add("FONTNAME", (0, i), (-1, i), RUPEE_FONT_BOLD)
+            ets.add("BACKGROUND", (0, i), (-1, i), colors.HexColor("#fee2e2"))
+            ets.add("TEXTCOLOR", (0, i), (-1, i), colors.HexColor("#DC2626"))
+        elif row[0] == "TOTAL EXPENSES":
+            ets.add("FONTNAME", (0, i), (-1, i), RUPEE_FONT_BOLD)
+            ets.add("BACKGROUND", (0, i), (-1, i), colors.HexColor("#f4f4f5"))
+    et.setStyle(ets)
+    story.append(et)
+
+    # Summary cards (Net / Expected Cash)
+    story.append(Spacer(1, 10))
+    summary = Table(
+        [[
+            Paragraph(
+                f"<font color='#71717a' size=8>OVERALL NET</font><br/>"
+                f"<font color='#71717a' size=7>Total Collection − Total Expense</font><br/><br/>"
+                f"<font size=14 color='{'#059669' if (data['total_collection']-data['total_expense'])>=0 else '#DC2626'}'><b>"
+                f"{_rupee(data['total_collection']-data['total_expense'])}</b></font>",
+                ParagraphStyle("box", parent=styles["Normal"], fontName=RUPEE_FONT),
+            ),
+            Paragraph(
+                f"<font color='#71717a' size=8>EXPECTED CASH IN HAND</font><br/>"
+                f"<font color='#71717a' size=7>Cash Collection − Cash Expense</font><br/>"
+                f"<font color='#71717a' size=7>({_rupee(cash_collection)} − {_rupee(cash_expense)})</font><br/>"
+                f"<font size=14><b>{_rupee(expected_cash)}</b></font>",
+                ParagraphStyle("box", parent=styles["Normal"], fontName=RUPEE_FONT),
+            ),
+        ]],
+        colWidths=[91 * mm, 91 * mm],
+    )
+    summary.setStyle(TableStyle([
+        ("BOX", (0, 0), (0, -1), 0.4, colors.HexColor("#e5e7eb")),
+        ("BOX", (1, 0), (1, -1), 1.5, colors.HexColor("#09090b")),
+        ("BACKGROUND", (1, 0), (1, -1), colors.HexColor("#f9fafb")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+        ("TOPPADDING", (0, 0), (-1, -1), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    story.append(summary)
+
+    # Cash Denomination + Reconciliation side-by-side (denom left, recon right)
+    story.append(Spacer(1, 10))
+
+    # Build denomination sub-table
+    d_rows = [["Denom", "Count", "Total"]]
+    counts = data.get("denominations") or {}
+    for d in DENOMINATIONS:
+        c = int(counts.get(str(d), 0) or 0)
+        d_rows.append([f"\u20b9 {d}", str(c), _rupee(d * c)])
+    d_rows.append(["Denom Total", "", _rupee(denom_total)])
+    denom_tbl = Table(d_rows, colWidths=[22 * mm, 18 * mm, 32 * mm], repeatRows=1)
+    dts = _table_style()
+    dts.add("FONTNAME", (0, -1), (-1, -1), RUPEE_FONT_BOLD)
+    dts.add("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f4f4f5"))
+    dts.add("FONTSIZE", (0, 0), (-1, -1), 8)
+    denom_tbl.setStyle(dts)
+
+    # Build reconciliation sub-table
+    tone = {"TALLIED": "#059669", "EXCESS": "#B45309", "SHORT": "#DC2626"}[status]
+    tone_bg = {"TALLIED": "#ecfdf5", "EXCESS": "#fffbeb", "SHORT": "#fef2f2"}[status]
+    diff_display = "0.00" if abs(diff) < 0.005 else f"{'+' if diff>0 else ''}{diff:,.2f}"
+    recon_html = (
+        f"<font color='{tone}' size=9><b>CASH RECONCILIATION</b></font><br/><br/>"
+        f"<font color='#71717a' size=8>Expected</font> &nbsp; "
+        f"<font size=10><b>{_rupee(expected_cash)}</b></font><br/>"
+        f"<font color='#71717a' size=8>Counted</font> &nbsp;&nbsp; "
+        f"<font size=10><b>{_rupee(denom_total)}</b></font><br/>"
+        f"<font color='#71717a' size=8>Difference</font> &nbsp; "
+        f"<font color='{tone}' size=10><b>\u20b9{diff_display}</b></font><br/><br/>"
+        f"<font color='{tone}' size=10><b>{status}</b></font><br/><br/>"
+        f"<font color='#71717a' size=7>= Cash Coll ({_rupee(cash_collection)}) − "
+        f"Cash Exp ({_rupee(cash_expense)})</font>"
+    )
+    recon_para = Paragraph(recon_html, ParagraphStyle("rec", parent=styles["Normal"], fontName=RUPEE_FONT))
+    recon_tbl = Table([[recon_para]], colWidths=[105 * mm])
+    recon_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(tone_bg)),
+        ("BOX", (0, 0), (-1, -1), 0.8, colors.HexColor(tone)),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+        ("TOPPADDING", (0, 0), (-1, -1), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+
+    combo = Table([[denom_tbl, recon_tbl]], colWidths=[75 * mm, 107 * mm])
+    combo.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    story.append(combo)
+
+    # Non-cash breakdown
+    story.append(Spacer(1, 10))
+    story.append(Paragraph("Non-Cash Collections", h2))
+    nc_header = other_modes
+    nc_values = [_rupee(data["mode_wise"].get(m, 0)) for m in other_modes]
+    nc = Table([nc_header, nc_values], colWidths=[60 * mm, 60 * mm, 62 * mm])
+    nc.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (-1, 0), RUPEE_FONT),
+        ("FONTSIZE", (0, 0), (-1, 0), 8),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#71717a")),
+        ("FONTNAME", (0, 1), (-1, 1), RUPEE_FONT_BOLD),
+        ("FONTSIZE", (0, 1), (-1, 1), 12),
+        ("BOX", (0, 0), (-1, -1), 0.3, colors.HexColor("#e5e7eb")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#e5e7eb")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(nc)
+
+    # Signatures
+    story.append(Spacer(1, 18))
+    sig = Table([[Paragraph("<br/><br/><br/>_________________<br/><font size=8 color='#71717a'>Prepared by</font>", small),
+                  Paragraph("<br/><br/><br/>_________________<br/><font size=8 color='#71717a'>Verified by</font>", small)]],
+                colWidths=[91 * mm, 91 * mm])
+    story.append(sig)
+
+    pdf.build(story)
+    buf.seek(0)
+    fname = f"daily_sheet_{date}.pdf"
     return StreamingResponse(buf, media_type="application/pdf",
                              headers={"Content-Disposition": f"attachment; filename={fname}"})
 
@@ -923,12 +1217,12 @@ async def whatsapp_share(body: WhatsAppShareIn, user: dict = Depends(get_current
     sheet = await daily_sheet(body.date, user)  # type: ignore
     text = (
         f"*Daily Report* — {body.date}\n"
-        f"👤 {sheet['user']['name']}\n\n"
-        f"*Collections:* Rs. {sheet['total_collection']:,.2f}\n"
-        + "".join([f"  • {k}: Rs. {v:,.2f}\n" for k, v in sheet["mode_wise"].items()])
-        + f"\n*Expenses:* Rs. {sheet['total_expense']:,.2f}\n"
-        + "".join([f"  • {k}: Rs. {v:,.2f}\n" for k, v in sheet["category_wise"].items()])
-        + f"\n*Net Balance:* Rs. {sheet['total_collection'] - sheet['total_expense']:,.2f}"
+        f"\U0001F464 {sheet['user']['name']}\n\n"
+        f"*Collections:* \u20b9{sheet['total_collection']:,.2f}\n"
+        + "".join([f"  • {k}: \u20b9{v:,.2f}\n" for k, v in sheet["mode_wise"].items()])
+        + f"\n*Expenses:* \u20b9{sheet['total_expense']:,.2f}\n"
+        + "".join([f"  • {k}: \u20b9{v:,.2f}\n" for k, v in sheet["category_wise"].items()])
+        + f"\n*Net Balance:* \u20b9{sheet['total_collection'] - sheet['total_expense']:,.2f}"
     )
 
     token = os.environ.get("WHATSAPP_ACCESS_TOKEN", "")

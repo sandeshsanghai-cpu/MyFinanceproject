@@ -31,6 +31,8 @@ import {
 import { toast } from "sonner";
 import { Plus, Pencil, Trash2, Filter } from "lucide-react";
 
+const MODES = ["Cash", "UPI", "Bank Transfer", "Card"];
+
 export default function Expenses() {
   const { user } = useAuth();
   const [items, setItems] = useState([]);
@@ -40,7 +42,7 @@ export default function Expenses() {
   const [catFilter, setCatFilter] = useState("all");
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
-  const [form, setForm] = useState({ date: todayISO(), category_id: "", amount: "", description: "" });
+  const [form, setForm] = useState({ date: todayISO(), category_id: "", amount: "", payment_mode: "Cash", description: "" });
 
   const load = async () => {
     const params = {};
@@ -62,7 +64,7 @@ export default function Expenses() {
 
   const openNew = () => {
     setEditing(null);
-    setForm({ date: todayISO(), category_id: categories[0]?.id || "", amount: "", description: "" });
+    setForm({ date: todayISO(), category_id: categories[0]?.id || "", amount: "", payment_mode: "Cash", description: "" });
     setOpen(true);
   };
 
@@ -72,6 +74,7 @@ export default function Expenses() {
       date: row.date.slice(0, 10),
       category_id: row.category_id,
       amount: row.amount,
+      payment_mode: row.payment_mode || "Cash",
       description: row.description || "",
     });
     setOpen(true);
@@ -91,6 +94,7 @@ export default function Expenses() {
         date: form.date,
         category_id: form.category_id,
         amount: Number(form.amount),
+        payment_mode: form.payment_mode,
         description: form.description,
       };
       if (editing) {
@@ -183,6 +187,7 @@ export default function Expenses() {
             <TableRow>
               <TableHead>Date</TableHead>
               <TableHead>Category</TableHead>
+              <TableHead>Mode</TableHead>
               {user.role !== "user" && <TableHead>User</TableHead>}
               <TableHead>Description</TableHead>
               <TableHead className="text-right">Amount</TableHead>
@@ -192,7 +197,7 @@ export default function Expenses() {
           <TableBody>
             {items.length === 0 && (
               <TableRow>
-                <TableCell colSpan={6} className="text-center py-16 text-zinc-500">
+                <TableCell colSpan={7} className="text-center py-16 text-zinc-500">
                   No expenses. Add one to get started.
                 </TableCell>
               </TableRow>
@@ -203,6 +208,17 @@ export default function Expenses() {
                 <TableCell>
                   <span className="inline-flex px-2 py-0.5 rounded text-xs bg-[#EF4444]/10 text-[#DC2626] border border-[#EF4444]/20">
                     {r.category_name}
+                  </span>
+                </TableCell>
+                <TableCell>
+                  <span
+                    className={`inline-flex px-2 py-0.5 rounded text-xs ${
+                      (r.payment_mode || "Cash") === "Cash"
+                        ? "bg-[#10B981]/10 text-[#059669]"
+                        : "bg-zinc-100 text-zinc-700"
+                    }`}
+                  >
+                    {r.payment_mode || "Cash"}
                   </span>
                 </TableCell>
                 {user.role !== "user" && <TableCell>{r.user_name}</TableCell>}
@@ -275,6 +291,24 @@ export default function Expenses() {
                   ))}
                 </SelectContent>
               </Select>
+            </div>
+            <div>
+              <Label>Payment Mode</Label>
+              <Select value={form.payment_mode} onValueChange={(v) => setForm({ ...form, payment_mode: v })}>
+                <SelectTrigger data-testid="expense-mode-select">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="bg-white">
+                  {MODES.map((m) => (
+                    <SelectItem key={m} value={m}>
+                      {m}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <div className="text-xs text-zinc-500 mt-1">
+                Only <b>Cash</b> expenses reduce your reconciled cash-in-hand on the Daily Sheet.
+              </div>
             </div>
             <div>
               <Label>Description</Label>
