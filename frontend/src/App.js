@@ -13,6 +13,8 @@ import Modules from "@/pages/Modules";
 import Reports from "@/pages/Reports";
 import DailySheet from "@/pages/DailySheet";
 import AuditLogs from "@/pages/AuditLogs";
+import BusinessProfile from "@/pages/BusinessProfile";
+import Notifications from "@/pages/Notifications";
 import { Toaster } from "sonner";
 
 function App() {
@@ -29,6 +31,7 @@ function App() {
                 <Route path="/collections" element={<Collections />} />
                 <Route path="/expenses" element={<Expenses />} />
                 <Route path="/daily-sheet" element={<DailySheet />} />
+                <Route path="/notifications" element={<Notifications />} />
               </Route>
             </Route>
             <Route element={<ProtectedRoute roles={["super_admin", "admin"]} />}>
@@ -36,6 +39,7 @@ function App() {
                 <Route path="/reports" element={<Reports />} />
                 <Route path="/users" element={<Users />} />
                 <Route path="/audit-logs" element={<AuditLogs />} />
+                <Route path="/business-profile" element={<BusinessProfile />} />
               </Route>
             </Route>
             <Route element={<ProtectedRoute roles={["super_admin"]} />}>

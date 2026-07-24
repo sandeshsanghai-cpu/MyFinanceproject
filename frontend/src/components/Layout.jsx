@@ -15,6 +15,8 @@ import {
   ChevronDown,
   Landmark,
   Settings,
+  Building2,
+  Bell,
 } from "lucide-react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { useEffect, useState } from "react";
@@ -46,25 +48,15 @@ const NAV = [
     key: "settings",
     label: "Settings",
     icon: Settings,
-    roles: ["super_admin", "admin"],
+    roles: ["super_admin", "admin", "user"],
     children: [
+      { to: "/business-profile", label: "Business Profile", icon: Building2, roles: ["super_admin", "admin"] },
+      { to: "/notifications", label: "My Notifications", icon: Bell, roles: ["super_admin", "admin", "user"] },
       { to: "/categories", label: "Expense Categories", icon: Tags, roles: ["super_admin"] },
       { to: "/users", label: "Users", icon: Users, roles: ["super_admin", "admin"] },
+      { to: "/modules", label: "Modules", icon: Layers, roles: ["super_admin"] },
+      { to: "/audit-logs", label: "Audit Logs", icon: ScrollText, roles: ["super_admin", "admin"] },
     ],
-  },
-  {
-    type: "item",
-    to: "/modules",
-    label: "Modules",
-    icon: Layers,
-    roles: ["super_admin"],
-  },
-  {
-    type: "item",
-    to: "/audit-logs",
-    label: "Audit Logs",
-    icon: ScrollText,
-    roles: ["super_admin", "admin"],
   },
 ];
 

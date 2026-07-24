@@ -9,8 +9,11 @@ import logging
 import uuid
 import io
 import re
+import base64
+import asyncio
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Annotated, Any
+import pytz
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
 from fastapi.responses import StreamingResponse, JSONResponse
 from starlette.middleware.cors import CORSMiddleware
@@ -252,6 +255,20 @@ class DenominationIn(BaseModel):
 class WhatsAppShareIn(BaseModel):
     date: str
     to_number: str  # e164 without +, or with +
+
+
+class BusinessProfileIn(BaseModel):
+    name: str
+    address: Optional[str] = ""
+    phone: Optional[str] = ""
+    email: Optional[str] = ""
+    logo_data_url: Optional[str] = None  # base64 data URL, may be None to keep, "" to clear
+
+
+class NotificationPrefsIn(BaseModel):
+    whatsapp_number: Optional[str] = None  # e.g. +91XXXXXXXXXX
+    daily_summary_enabled: Optional[bool] = None
+    daily_summary_time: Optional[str] = None  # "HH:MM" (IST)
 
 
 # ---------- Startup ----------
@@ -967,6 +984,7 @@ async def report_pdf(
 @api.get("/daily-sheet/pdf")
 async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
     data = await daily_sheet(date, user)  # type: ignore
+    bp = await get_business_profile()
 
     cash_collection = data["mode_wise"].get("Cash", 0)
     cash_expense = data.get("cash_expense", 0)
@@ -989,18 +1007,43 @@ async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
                            fontName=RUPEE_FONT, textColor=colors.HexColor("#71717a"))
 
     story = []
-    # Header
-    header_tbl = Table(
-        [[
-            Paragraph("Daily Collection Sheet", h1),
-            Paragraph(f"<b>{data['user']['name']}</b><br/><font size=8 color='#71717a'>{date}</font>",
-                      ParagraphStyle("hr", parent=styles["Normal"], fontName=RUPEE_FONT, alignment=2)),
-        ]],
-        colWidths=[110 * mm, 70 * mm],
+    # Business header (logo + company name/address) + Title
+    from reportlab.platypus import Image as RLImage
+    logo_flow = None
+    if bp.get("logo_data_url") and "," in bp["logo_data_url"]:
+        try:
+            b64 = bp["logo_data_url"].split(",", 1)[1]
+            raw = base64.b64decode(b64)
+            logo_flow = RLImage(io.BytesIO(raw), width=22 * mm, height=22 * mm, kind="proportional")
+        except Exception:
+            logo_flow = None
+
+    biz_html = (
+        f"<font size=13 name='{RUPEE_FONT_BOLD}'>{bp['name']}</font>"
+        + (f"<br/><font size=8 color='#71717a'>{bp['address']}</font>" if bp.get("address") else "")
+        + (f"<br/><font size=8 color='#71717a'>{bp['phone']}{'  '+bp['email'] if bp.get('email') else ''}</font>"
+           if bp.get("phone") or bp.get("email") else "")
     )
+    biz_para = Paragraph(biz_html, ParagraphStyle("biz", parent=styles["Normal"], fontName=RUPEE_FONT))
+    right_para = Paragraph(
+        f"<font size=11 name='{RUPEE_FONT_BOLD}'>Daily Collection Sheet</font><br/>"
+        f"<font size=9 color='#71717a'>{data['user']['name']} &nbsp;•&nbsp; {date}</font>",
+        ParagraphStyle("hr", parent=styles["Normal"], fontName=RUPEE_FONT, alignment=2),
+    )
+    if logo_flow:
+        header_tbl = Table(
+            [[logo_flow, biz_para, right_para]],
+            colWidths=[26 * mm, 90 * mm, 66 * mm],
+        )
+    else:
+        header_tbl = Table(
+            [[biz_para, right_para]],
+            colWidths=[110 * mm, 72 * mm],
+        )
     header_tbl.setStyle(TableStyle([
         ("LINEBELOW", (0, 0), (-1, -1), 1.5, colors.HexColor("#09090b")),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
     story.append(header_tbl)
     story.append(Spacer(1, 8))
@@ -1250,6 +1293,149 @@ async def whatsapp_share(body: WhatsAppShareIn, user: dict = Depends(get_current
     except Exception as ex:
         logger.exception("WhatsApp send failed")
         return {"ok": False, "sent": False, "error": str(ex), "preview": text}
+
+
+# ---------- Business Profile ----------
+BP_KEY = "business_profile"
+
+
+async def get_business_profile() -> dict:
+    doc = await db.settings.find_one({"key": BP_KEY})
+    if not doc:
+        return {"name": "FinCRM", "address": "", "phone": "", "email": "", "logo_data_url": None}
+    return {
+        "name": doc.get("name", "FinCRM"),
+        "address": doc.get("address", ""),
+        "phone": doc.get("phone", ""),
+        "email": doc.get("email", ""),
+        "logo_data_url": doc.get("logo_data_url"),
+    }
+
+
+@api.get("/business-profile")
+async def business_profile_get(user: dict = Depends(get_current_user)):
+    return await get_business_profile()
+
+
+@api.put("/business-profile")
+async def business_profile_update(body: BusinessProfileIn,
+                                  user: dict = Depends(require_role("super_admin", "admin"))):
+    doc = body.model_dump(exclude_none=True)
+    # logo_data_url: "" = clear, None = keep
+    if body.logo_data_url == "":
+        doc["logo_data_url"] = None
+    if body.logo_data_url and len(body.logo_data_url) > 400_000:
+        raise HTTPException(400, "Logo too large (max ~300KB base64)")
+    doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.settings.update_one(
+        {"key": BP_KEY},
+        {"$set": {"key": BP_KEY, **doc}},
+        upsert=True,
+    )
+    await audit(user, "update", "business_profile", None, {k: (v if k != "logo_data_url" else "<data>") for k, v in doc.items()})
+    return await get_business_profile()
+
+
+# ---------- Notification Preferences (per user) ----------
+def _validate_time(t: str) -> str:
+    if not re.match(r"^\d{2}:\d{2}$", t or ""):
+        raise HTTPException(400, "Invalid time format (expected HH:MM)")
+    hh, mm = t.split(":")
+    if not (0 <= int(hh) <= 23 and 0 <= int(mm) <= 59):
+        raise HTTPException(400, "Invalid time value")
+    return f"{int(hh):02d}:{int(mm):02d}"
+
+
+@api.get("/notifications/me")
+async def notif_get(user: dict = Depends(get_current_user)):
+    doc = await db.users.find_one({"_id": ObjectId(user["id"])})
+    return {
+        "whatsapp_number": doc.get("whatsapp_number", ""),
+        "daily_summary_enabled": bool(doc.get("daily_summary_enabled", False)),
+        "daily_summary_time": doc.get("daily_summary_time", "20:00"),
+    }
+
+
+@api.put("/notifications/me")
+async def notif_update(body: NotificationPrefsIn, user: dict = Depends(get_current_user)):
+    updates = {}
+    if body.whatsapp_number is not None:
+        updates["whatsapp_number"] = body.whatsapp_number.strip()
+    if body.daily_summary_enabled is not None:
+        updates["daily_summary_enabled"] = bool(body.daily_summary_enabled)
+    if body.daily_summary_time is not None:
+        updates["daily_summary_time"] = _validate_time(body.daily_summary_time)
+    if updates:
+        await db.users.update_one({"_id": ObjectId(user["id"])}, {"$set": updates})
+        await audit(user, "update", "notification_prefs", user["id"], updates)
+    return await notif_get(user)
+
+
+# ---------- Daily Summary Scheduler (IST) ----------
+IST = pytz.timezone("Asia/Kolkata")
+
+
+async def _send_daily_summary(user_doc: dict):
+    """Send today's daily summary via WhatsApp to user_doc.whatsapp_number."""
+    uid = str(user_doc["_id"])
+    number = user_doc.get("whatsapp_number", "").strip()
+    if not number:
+        return
+    date_str = datetime.now(IST).strftime("%Y-%m-%d")
+    user_ctx = {
+        "id": uid, "email": user_doc.get("email", ""), "name": user_doc.get("name", ""),
+        "role": user_doc.get("role", "user"),
+    }
+    try:
+        sheet = await daily_sheet(date_str, user_ctx)  # type: ignore
+        body = WhatsAppShareIn(date=date_str, to_number=number)
+        await whatsapp_share(body, user_ctx)  # type: ignore
+        logger.info(f"Daily summary sent for {user_doc.get('email')} to {number}")
+    except Exception as ex:
+        logger.exception(f"Daily summary failed for {uid}: {ex}")
+
+
+_scheduler_task = None
+
+
+async def _scheduler_loop():
+    """Run every 60s. If current IST minute matches any user's daily_summary_time,
+    send the summary once for that minute."""
+    last_key = ""
+    while True:
+        try:
+            now = datetime.now(IST)
+            key = now.strftime("%Y-%m-%d %H:%M")
+            if key != last_key:
+                last_key = key
+                hhmm = now.strftime("%H:%M")
+                cursor = db.users.find({
+                    "daily_summary_enabled": True,
+                    "daily_summary_time": hhmm,
+                    "status": {"$ne": "inactive"},
+                })
+                targets = await cursor.to_list(1000)
+                for u in targets:
+                    if (u.get("whatsapp_number") or "").strip():
+                        asyncio.create_task(_send_daily_summary(u))
+        except Exception as ex:
+            logger.exception(f"scheduler tick failed: {ex}")
+        await asyncio.sleep(30)
+
+
+@app.on_event("startup")
+async def _start_scheduler():
+    global _scheduler_task
+    if _scheduler_task is None or _scheduler_task.done():
+        _scheduler_task = asyncio.create_task(_scheduler_loop())
+        logger.info("Daily summary scheduler started (IST tick every 30s)")
+
+
+@app.on_event("shutdown")
+async def _stop_scheduler():
+    global _scheduler_task
+    if _scheduler_task:
+        _scheduler_task.cancel()
 
 
 # ---------- Root ----------

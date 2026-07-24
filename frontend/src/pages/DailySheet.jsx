@@ -27,6 +27,7 @@ export default function DailySheet() {
   const [waNumber, setWaNumber] = useState("");
   const [waPreview, setWaPreview] = useState("");
   const [waSending, setWaSending] = useState(false);
+  const [bp, setBp] = useState(null);
 
   const load = useCallback(async () => {
     const { data } = await API.get("/daily-sheet", { params: { date } });
@@ -37,6 +38,9 @@ export default function DailySheet() {
   }, [date]);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    API.get("/business-profile").then((r) => setBp(r.data)).catch(() => {});
+  }, []);
 
   const saveDenom = async () => {
     setSaving(true);
@@ -159,14 +163,34 @@ export default function DailySheet() {
       {/* Printable A4 Sheet */}
       <div className="print-sheet bg-white border border-zinc-200 rounded-md p-8 max-w-[210mm] mx-auto">
         {/* Header */}
-        <div className="flex items-start justify-between border-b-2 border-zinc-950 pb-4 mb-6">
-          <div>
-            <div className="font-heading text-2xl font-semibold text-zinc-950">Daily Collection Sheet</div>
-            <div className="text-sm text-zinc-500 mt-1">
-              {new Date(date).toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+        <div className="flex items-start justify-between border-b-2 border-zinc-950 pb-4 mb-6 gap-4">
+          <div className="flex items-start gap-4 min-w-0">
+            {bp?.logo_data_url && (
+              <img
+                src={bp.logo_data_url}
+                alt="logo"
+                className="w-14 h-14 object-contain rounded"
+                data-testid="sheet-logo"
+              />
+            )}
+            <div className="min-w-0">
+              <div className="font-heading text-xl md:text-2xl font-semibold text-zinc-950 truncate" data-testid="sheet-business-name">
+                {bp?.name || "Daily Collection Sheet"}
+              </div>
+              {bp?.address && (
+                <div className="text-xs text-zinc-500 mt-0.5 whitespace-pre-line">{bp.address}</div>
+              )}
+              {(bp?.phone || bp?.email) && (
+                <div className="text-xs text-zinc-500 mt-0.5">
+                  {[bp?.phone, bp?.email].filter(Boolean).join("  •  ")}
+                </div>
+              )}
+              <div className="text-sm text-zinc-500 mt-2">
+                Daily Collection Sheet · {new Date(date).toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+              </div>
             </div>
           </div>
-          <div className="text-right text-sm">
+          <div className="text-right text-sm shrink-0">
             <div className="text-zinc-500">Prepared by</div>
             <div className="font-medium text-zinc-950">{data.user.name}</div>
           </div>
