@@ -61,23 +61,87 @@ body {
     }
 }
 
-/* Print styles for A4 daily sheet */
+/* Print styles for A4 daily sheet — single page, scale down for fit */
 @media print {
     body {
         background: white !important;
+        margin: 0 !important;
+        font-size: 9pt !important;
     }
     .print\:hidden {
         display: none !important;
     }
+    /* Kill outer paddings so the sheet takes the full A4 page */
+    .print-outer {
+        padding: 0 !important;
+        margin: 0 !important;
+        max-width: 100% !important;
+    }
     .print-sheet {
         max-width: 100% !important;
+        width: 100% !important;
         box-shadow: none !important;
         border: none !important;
-        padding: 0 !important;
+        padding: 4mm !important;
+        margin: 0 !important;
+        border-radius: 0 !important;
+        page-break-inside: avoid;
+        break-inside: avoid;
     }
+    /* Compact typography on print */
+    .print-sheet h1,
+    .print-sheet .font-heading {
+        font-size: 12pt !important;
+        line-height: 1.15 !important;
+    }
+    .print-sheet .text-xs,
+    .print-sheet table,
+    .print-sheet td,
+    .print-sheet th {
+        font-size: 8pt !important;
+    }
+    .print-sheet .text-\[10px\] {
+        font-size: 7pt !important;
+    }
+    /* Kill big spacing on print */
+    .print-sheet .mb-6,
+    .print-sheet .mb-8 {
+        margin-bottom: 4mm !important;
+    }
+    .print-sheet .mb-4,
+    .print-sheet .mb-3,
+    .print-sheet .mb-2 {
+        margin-bottom: 2mm !important;
+    }
+    .print-sheet .p-8,
+    .print-sheet .p-6 {
+        padding: 4mm !important;
+    }
+    .print-sheet .p-4,
+    .print-sheet .p-3 {
+        padding: 2mm !important;
+    }
+    .print-sheet .py-2,
+    .print-sheet .py-1\.5,
+    .print-sheet .py-1 {
+        padding-top: 1mm !important;
+        padding-bottom: 1mm !important;
+    }
+    .print-sheet .mt-10,
+    .print-sheet .mt-16 {
+        margin-top: 4mm !important;
+    }
+    .print-sheet .pt-6 {
+        padding-top: 3mm !important;
+    }
+    /* Signature spacer suppression */
+    .print-sheet .print-signature {
+        margin-top: 8mm !important;
+    }
+    /* Force sheet to render on ONE A4 sheet, scale everything down if needed */
     @page {
         size: A4;
-        margin: 15mm;
+        margin: 8mm;
     }
 }
 

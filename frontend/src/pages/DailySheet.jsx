@@ -135,7 +135,7 @@ export default function DailySheet() {
       : "bg-[#EF4444]/10 text-[#DC2626] border-[#EF4444]/30";
 
   return (
-    <div className="p-6 md:p-8 max-w-[1200px]">
+    <div className="p-6 md:p-8 max-w-[1200px] print-outer">
       <div className="print:hidden">
         <PageHeader
           title="Daily Collection Sheet"
@@ -477,7 +477,7 @@ export default function DailySheet() {
           </div>
         </div>
 
-        <div className="mt-10 pt-6 border-t border-zinc-200 grid grid-cols-2 gap-6 text-sm text-zinc-500">
+        <div className="mt-10 pt-6 border-t border-zinc-200 grid grid-cols-2 gap-6 text-sm text-zinc-500 print-signature">
           <div>
             <div className="border-t border-zinc-400 pt-2 mt-16">Prepared by</div>
           </div>

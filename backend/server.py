@@ -996,19 +996,30 @@ async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
     other_modes = ["UPI", "Bank Transfer", "Card"]
 
     buf = io.BytesIO()
-    pdf = SimpleDocTemplate(buf, pagesize=A4, topMargin=15 * mm, bottomMargin=15 * mm,
-                            leftMargin=12 * mm, rightMargin=12 * mm, title=f"Daily Sheet {date}")
+    pdf = SimpleDocTemplate(buf, pagesize=A4, topMargin=8 * mm, bottomMargin=8 * mm,
+                            leftMargin=8 * mm, rightMargin=8 * mm, title=f"Daily Sheet {date}")
     styles = _base_styles()
-    h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=16,
-                        fontName=RUPEE_FONT_BOLD, textColor=colors.HexColor("#09090b"))
-    h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=11,
+    h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=13,
                         fontName=RUPEE_FONT_BOLD, textColor=colors.HexColor("#09090b"),
-                        spaceBefore=6, spaceAfter=4)
-    small = ParagraphStyle("small", parent=styles["Normal"], fontSize=9,
+                        leading=15)
+    h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=9,
+                        fontName=RUPEE_FONT_BOLD, textColor=colors.HexColor("#09090b"),
+                        spaceBefore=2, spaceAfter=2, leading=11)
+    small = ParagraphStyle("small", parent=styles["Normal"], fontSize=7,
                            fontName=RUPEE_FONT, textColor=colors.HexColor("#71717a"))
 
     story = []
     # Business header (logo + company name/address) + Title
+
+    def _compact(ts, fs=7):
+        """Override _table_style paddings/font to fit A4 single page."""
+        ts.add("FONTSIZE", (0, 0), (-1, -1), fs)
+        ts.add("LEFTPADDING", (0, 0), (-1, -1), 3)
+        ts.add("RIGHTPADDING", (0, 0), (-1, -1), 3)
+        ts.add("TOPPADDING", (0, 0), (-1, -1), 2)
+        ts.add("BOTTOMPADDING", (0, 0), (-1, -1), 2)
+        return ts
+
     from reportlab.platypus import Image as RLImage
     logo_flow = None
     if bp.get("logo_data_url") and "," in bp["logo_data_url"]:
@@ -1034,20 +1045,21 @@ async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
     if logo_flow:
         header_tbl = Table(
             [[logo_flow, biz_para, right_para]],
-            colWidths=[26 * mm, 90 * mm, 66 * mm],
+            colWidths=[20 * mm, 100 * mm, 74 * mm],
         )
     else:
         header_tbl = Table(
             [[biz_para, right_para]],
-            colWidths=[110 * mm, 72 * mm],
+            colWidths=[120 * mm, 74 * mm],
         )
     header_tbl.setStyle(TableStyle([
-        ("LINEBELOW", (0, 0), (-1, -1), 1.5, colors.HexColor("#09090b")),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LINEBELOW", (0, 0), (-1, -1), 1, colors.HexColor("#09090b")),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
     story.append(header_tbl)
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 3))
 
     # Collections table
     story.append(Paragraph("Collections", h2))
@@ -1064,36 +1076,37 @@ async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
     if len(rows) == 1:
         rows.append(["", "No collections recorded", "", "", "", ""])
     rows.append(["", "", "", "", "TOTAL", _rupee(data["total_collection"])])
-    t = Table(rows, colWidths=[8 * mm, 55 * mm, 22 * mm, 22 * mm, 45 * mm, 30 * mm], repeatRows=1)
+    t = Table(rows, colWidths=[7 * mm, 55 * mm, 22 * mm, 22 * mm, 60 * mm, 28 * mm], repeatRows=1)
     ts = _table_style()
+    _compact(ts, fs=7)
     ts.add("FONTNAME", (0, -1), (-1, -1), RUPEE_FONT_BOLD)
     ts.add("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f4f4f5"))
     t.setStyle(ts)
     story.append(t)
 
     # Mode-wise summary strip
-    story.append(Spacer(1, 6))
+    story.append(Spacer(1, 3))
     strip_rows = [["Cash", "UPI", "Bank Transfer", "Card"],
                   [_rupee(data["mode_wise"].get(m, 0)) for m in ["Cash", "UPI", "Bank Transfer", "Card"]]]
-    strip = Table(strip_rows, colWidths=[45 * mm] * 4)
+    strip = Table(strip_rows, colWidths=[48 * mm] * 4)
     strip.setStyle(TableStyle([
         ("FONTNAME", (0, 0), (-1, 0), RUPEE_FONT),
         ("FONTNAME", (0, 1), (-1, 1), RUPEE_FONT_BOLD),
-        ("FONTSIZE", (0, 0), (-1, 0), 8),
-        ("FONTSIZE", (0, 1), (-1, 1), 10),
+        ("FONTSIZE", (0, 0), (-1, 0), 7),
+        ("FONTSIZE", (0, 1), (-1, 1), 9),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#71717a")),
         ("BOX", (0, 0), (0, -1), 0.6, colors.HexColor("#10B981")),
         ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#ecfdf5")),
         ("BOX", (1, 0), (-1, -1), 0.3, colors.HexColor("#e5e7eb")),
         ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 8),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 2),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
     ]))
     story.append(strip)
 
     # Expenses (category-wise)
-    story.append(Spacer(1, 10))
+    story.append(Spacer(1, 4))
     story.append(Paragraph("Expenses (Category-wise)", h2))
     exp_rows = [["Category / Description", "Mode", "Amount"]]
     # group by category
@@ -1113,8 +1126,9 @@ async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
                 _rupee(e["amount"]),
             ])
     exp_rows.append(["TOTAL EXPENSES", "", _rupee(data["total_expense"])])
-    et = Table(exp_rows, colWidths=[125 * mm, 25 * mm, 32 * mm], repeatRows=1)
+    et = Table(exp_rows, colWidths=[130 * mm, 25 * mm, 39 * mm], repeatRows=1)
     ets = _table_style()
+    _compact(ets, fs=7)
     # highlight category rows
     for i, row in enumerate(exp_rows):
         if i == 0:
@@ -1130,39 +1144,38 @@ async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
     story.append(et)
 
     # Summary cards (Net / Expected Cash)
-    story.append(Spacer(1, 10))
+    story.append(Spacer(1, 4))
     summary = Table(
         [[
             Paragraph(
-                f"<font color='#71717a' size=8>OVERALL NET</font><br/>"
-                f"<font color='#71717a' size=7>Total Collection − Total Expense</font><br/><br/>"
-                f"<font size=14 color='{'#059669' if (data['total_collection']-data['total_expense'])>=0 else '#DC2626'}'><b>"
+                f"<font color='#71717a' size=7>OVERALL NET</font><br/>"
+                f"<font color='#71717a' size=6>Total Coll − Total Exp</font><br/>"
+                f"<font size=11 color='{'#059669' if (data['total_collection']-data['total_expense'])>=0 else '#DC2626'}'><b>"
                 f"{_rupee(data['total_collection']-data['total_expense'])}</b></font>",
                 ParagraphStyle("box", parent=styles["Normal"], fontName=RUPEE_FONT),
             ),
             Paragraph(
-                f"<font color='#71717a' size=8>EXPECTED CASH IN HAND</font><br/>"
-                f"<font color='#71717a' size=7>Cash Collection − Cash Expense</font><br/>"
-                f"<font color='#71717a' size=7>({_rupee(cash_collection)} − {_rupee(cash_expense)})</font><br/>"
-                f"<font size=14><b>{_rupee(expected_cash)}</b></font>",
+                f"<font color='#71717a' size=7>EXPECTED CASH IN HAND</font><br/>"
+                f"<font color='#71717a' size=6>{_rupee(cash_collection)} − {_rupee(cash_expense)}</font><br/>"
+                f"<font size=11><b>{_rupee(expected_cash)}</b></font>",
                 ParagraphStyle("box", parent=styles["Normal"], fontName=RUPEE_FONT),
             ),
         ]],
-        colWidths=[91 * mm, 91 * mm],
+        colWidths=[97 * mm, 97 * mm],
     )
     summary.setStyle(TableStyle([
         ("BOX", (0, 0), (0, -1), 0.4, colors.HexColor("#e5e7eb")),
-        ("BOX", (1, 0), (1, -1), 1.5, colors.HexColor("#09090b")),
+        ("BOX", (1, 0), (1, -1), 1.2, colors.HexColor("#09090b")),
         ("BACKGROUND", (1, 0), (1, -1), colors.HexColor("#f9fafb")),
-        ("LEFTPADDING", (0, 0), (-1, -1), 10),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-        ("TOPPADDING", (0, 0), (-1, -1), 8),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ]))
     story.append(summary)
 
     # Cash Denomination + Reconciliation side-by-side (denom left, recon right)
-    story.append(Spacer(1, 10))
+    story.append(Spacer(1, 4))
 
     # Build denomination sub-table
     d_rows = [["Denom", "Count", "Total"]]
@@ -1173,9 +1186,9 @@ async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
     d_rows.append(["Denom Total", "", _rupee(denom_total)])
     denom_tbl = Table(d_rows, colWidths=[22 * mm, 18 * mm, 32 * mm], repeatRows=1)
     dts = _table_style()
+    _compact(dts, fs=7)
     dts.add("FONTNAME", (0, -1), (-1, -1), RUPEE_FONT_BOLD)
     dts.add("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f4f4f5"))
-    dts.add("FONTSIZE", (0, 0), (-1, -1), 8)
     denom_tbl.setStyle(dts)
 
     # Build reconciliation sub-table
@@ -1183,30 +1196,28 @@ async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
     tone_bg = {"TALLIED": "#ecfdf5", "EXCESS": "#fffbeb", "SHORT": "#fef2f2"}[status]
     diff_display = "0.00" if abs(diff) < 0.005 else f"{'+' if diff>0 else ''}{diff:,.2f}"
     recon_html = (
-        f"<font color='{tone}' size=9><b>CASH RECONCILIATION</b></font><br/><br/>"
-        f"<font color='#71717a' size=8>Expected</font> &nbsp; "
-        f"<font size=10><b>{_rupee(expected_cash)}</b></font><br/>"
-        f"<font color='#71717a' size=8>Counted</font> &nbsp;&nbsp; "
-        f"<font size=10><b>{_rupee(denom_total)}</b></font><br/>"
-        f"<font color='#71717a' size=8>Difference</font> &nbsp; "
-        f"<font color='{tone}' size=10><b>\u20b9{diff_display}</b></font><br/><br/>"
-        f"<font color='{tone}' size=10><b>{status}</b></font><br/><br/>"
-        f"<font color='#71717a' size=7>= Cash Coll ({_rupee(cash_collection)}) − "
-        f"Cash Exp ({_rupee(cash_expense)})</font>"
+        f"<font color='{tone}' size=8><b>CASH RECONCILIATION</b></font><br/><br/>"
+        f"<font color='#71717a' size=7>Expected</font> &nbsp; "
+        f"<font size=9><b>{_rupee(expected_cash)}</b></font><br/>"
+        f"<font color='#71717a' size=7>Counted</font> &nbsp;&nbsp; "
+        f"<font size=9><b>{_rupee(denom_total)}</b></font><br/>"
+        f"<font color='#71717a' size=7>Difference</font> &nbsp; "
+        f"<font color='{tone}' size=9><b>\u20b9{diff_display}</b></font><br/><br/>"
+        f"<font color='{tone}' size=9><b>{status}</b></font>"
     )
     recon_para = Paragraph(recon_html, ParagraphStyle("rec", parent=styles["Normal"], fontName=RUPEE_FONT))
-    recon_tbl = Table([[recon_para]], colWidths=[105 * mm])
+    recon_tbl = Table([[recon_para]], colWidths=[115 * mm])
     recon_tbl.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(tone_bg)),
-        ("BOX", (0, 0), (-1, -1), 0.8, colors.HexColor(tone)),
-        ("LEFTPADDING", (0, 0), (-1, -1), 10),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-        ("TOPPADDING", (0, 0), (-1, -1), 8),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+        ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor(tone)),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
     ]))
 
-    combo = Table([[denom_tbl, recon_tbl]], colWidths=[75 * mm, 107 * mm])
+    combo = Table([[denom_tbl, recon_tbl]], colWidths=[75 * mm, 119 * mm])
     combo.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("LEFTPADDING", (0, 0), (-1, -1), 0),
@@ -1215,30 +1226,30 @@ async def daily_sheet_pdf(date: str, user: dict = Depends(get_current_user)):
     story.append(combo)
 
     # Non-cash breakdown
-    story.append(Spacer(1, 10))
+    story.append(Spacer(1, 4))
     story.append(Paragraph("Non-Cash Collections", h2))
     nc_header = other_modes
     nc_values = [_rupee(data["mode_wise"].get(m, 0)) for m in other_modes]
-    nc = Table([nc_header, nc_values], colWidths=[60 * mm, 60 * mm, 62 * mm])
+    nc = Table([nc_header, nc_values], colWidths=[64 * mm, 64 * mm, 66 * mm])
     nc.setStyle(TableStyle([
         ("FONTNAME", (0, 0), (-1, 0), RUPEE_FONT),
-        ("FONTSIZE", (0, 0), (-1, 0), 8),
+        ("FONTSIZE", (0, 0), (-1, 0), 7),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#71717a")),
         ("FONTNAME", (0, 1), (-1, 1), RUPEE_FONT_BOLD),
-        ("FONTSIZE", (0, 1), (-1, 1), 12),
+        ("FONTSIZE", (0, 1), (-1, 1), 10),
         ("BOX", (0, 0), (-1, -1), 0.3, colors.HexColor("#e5e7eb")),
         ("INNERGRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#e5e7eb")),
-        ("LEFTPADDING", (0, 0), (-1, -1), 8),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
     ]))
     story.append(nc)
 
-    # Signatures
-    story.append(Spacer(1, 18))
-    sig = Table([[Paragraph("<br/><br/><br/>_________________<br/><font size=8 color='#71717a'>Prepared by</font>", small),
-                  Paragraph("<br/><br/><br/>_________________<br/><font size=8 color='#71717a'>Verified by</font>", small)]],
-                colWidths=[91 * mm, 91 * mm])
+    # Signatures — very compact
+    story.append(Spacer(1, 8))
+    sig = Table([[Paragraph("_________________<br/><font size=7 color='#71717a'>Prepared by</font>", small),
+                  Paragraph("_________________<br/><font size=7 color='#71717a'>Verified by</font>", small)]],
+                colWidths=[97 * mm, 97 * mm])
     story.append(sig)
 
     pdf.build(story)
