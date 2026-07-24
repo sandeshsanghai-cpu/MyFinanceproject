@@ -198,9 +198,11 @@ class CategoryUpdate(BaseModel):
 
 
 class CollectionIn(BaseModel):
-    date: str  # YYYY-MM-DD
+    date: str  # YYYY-MM-DD (entry date)
     amount: float
     payment_mode: str
+    customer_name: str
+    invoice_date: Optional[str] = None  # YYYY-MM-DD; defaults to entry date
     remarks: Optional[str] = ""
     user_id: Optional[str] = None  # admin can set for another user
 
@@ -209,6 +211,8 @@ class CollectionUpdate(BaseModel):
     date: Optional[str] = None
     amount: Optional[float] = None
     payment_mode: Optional[str] = None
+    customer_name: Optional[str] = None
+    invoice_date: Optional[str] = None
     remarks: Optional[str] = None
 
 
@@ -534,18 +538,21 @@ async def create_collection(body: CollectionIn, user: dict = Depends(get_current
     if body.payment_mode not in PAYMENT_MODES:
         raise HTTPException(400, "Invalid payment mode")
     dt = parse_date(body.date)
+    inv_dt = parse_date(body.invoice_date) if body.invoice_date else dt
     uid = body.user_id if (body.user_id and user["role"] in ("super_admin", "admin")) else user["id"]
     doc = {
         "user_id": uid, "date": dt.isoformat(),
         "amount": float(body.amount),
         "payment_mode": body.payment_mode,
+        "customer_name": (body.customer_name or "").strip(),
+        "invoice_date": inv_dt.isoformat(),
         "remarks": body.remarks or "",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "created_by": user["id"],
     }
     res = await db.collections.insert_one(doc)
     doc["_id"] = res.inserted_id
-    await audit(user, "create", "collection", str(res.inserted_id), {"amount": body.amount})
+    await audit(user, "create", "collection", str(res.inserted_id), {"amount": body.amount, "customer": doc["customer_name"]})
     return clean_doc(doc)
 
 
@@ -559,6 +566,8 @@ async def update_collection(cid: str, body: CollectionUpdate, user: dict = Depen
     updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
     if "date" in updates:
         updates["date"] = parse_date(updates["date"]).isoformat()
+    if "invoice_date" in updates:
+        updates["invoice_date"] = parse_date(updates["invoice_date"]).isoformat()
     if "payment_mode" in updates and updates["payment_mode"] not in PAYMENT_MODES:
         raise HTTPException(400, "Invalid payment mode")
     if "amount" in updates:

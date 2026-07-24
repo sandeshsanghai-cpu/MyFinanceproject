@@ -39,7 +39,7 @@ export default function Collections() {
   const [dateTo, setDateTo] = useState("");
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
-  const [form, setForm] = useState({ date: todayISO(), amount: "", payment_mode: "Cash", remarks: "" });
+  const [form, setForm] = useState({ date: todayISO(), amount: "", payment_mode: "Cash", customer_name: "", invoice_date: todayISO(), remarks: "" });
 
   const load = async () => {
     const params = {};
@@ -56,7 +56,7 @@ export default function Collections() {
 
   const openNew = () => {
     setEditing(null);
-    setForm({ date: todayISO(), amount: "", payment_mode: "Cash", remarks: "" });
+    setForm({ date: todayISO(), amount: "", payment_mode: "Cash", customer_name: "", invoice_date: todayISO(), remarks: "" });
     setOpen(true);
   };
 
@@ -66,6 +66,8 @@ export default function Collections() {
       date: row.date.slice(0, 10),
       amount: row.amount,
       payment_mode: row.payment_mode,
+      customer_name: row.customer_name || "",
+      invoice_date: (row.invoice_date || row.date).slice(0, 10),
       remarks: row.remarks || "",
     });
     setOpen(true);
@@ -73,25 +75,27 @@ export default function Collections() {
 
   const submit = async () => {
     try {
+      if (!form.customer_name.trim()) {
+        toast.error("Customer name is required");
+        return;
+      }
       if (!form.amount || Number(form.amount) <= 0) {
         toast.error("Amount must be greater than 0");
         return;
       }
+      const body = {
+        date: form.date,
+        amount: Number(form.amount),
+        payment_mode: form.payment_mode,
+        customer_name: form.customer_name.trim(),
+        invoice_date: form.invoice_date,
+        remarks: form.remarks,
+      };
       if (editing) {
-        await API.put(`/collections/${editing.id}`, {
-          date: form.date,
-          amount: Number(form.amount),
-          payment_mode: form.payment_mode,
-          remarks: form.remarks,
-        });
+        await API.put(`/collections/${editing.id}`, body);
         toast.success("Collection updated");
       } else {
-        await API.post("/collections", {
-          date: form.date,
-          amount: Number(form.amount),
-          payment_mode: form.payment_mode,
-          remarks: form.remarks,
-        });
+        await API.post("/collections", body);
         toast.success("Collection added");
       }
       setOpen(false);
@@ -173,6 +177,8 @@ export default function Collections() {
           <TableHeader>
             <TableRow>
               <TableHead>Date</TableHead>
+              <TableHead>Customer</TableHead>
+              <TableHead>Invoice Date</TableHead>
               {user.role !== "user" && <TableHead>User</TableHead>}
               <TableHead>Mode</TableHead>
               <TableHead>Remarks</TableHead>
@@ -183,7 +189,7 @@ export default function Collections() {
           <TableBody>
             {items.length === 0 && (
               <TableRow>
-                <TableCell colSpan={6} className="text-center py-16 text-zinc-500">
+                <TableCell colSpan={8} className="text-center py-16 text-zinc-500">
                   No entries. Click "New Collection" to add one.
                 </TableCell>
               </TableRow>
@@ -191,6 +197,10 @@ export default function Collections() {
             {items.map((r) => (
               <TableRow key={r.id} data-testid={`collection-row-${r.id}`}>
                 <TableCell className="font-mono-num">{r.date.slice(0, 10)}</TableCell>
+                <TableCell className="font-medium">{r.customer_name || "—"}</TableCell>
+                <TableCell className="font-mono-num text-zinc-600">
+                  {(r.invoice_date || r.date).slice(0, 10)}
+                </TableCell>
                 {user.role !== "user" && <TableCell>{r.user_name}</TableCell>}
                 <TableCell>
                   <span className="inline-flex px-2 py-0.5 rounded text-xs bg-zinc-100 text-zinc-700">
@@ -229,9 +239,18 @@ export default function Collections() {
             <DialogTitle className="font-heading">{editing ? "Edit Collection" : "New Collection"}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4">
+            <div>
+              <Label>Customer / Party Name</Label>
+              <Input
+                value={form.customer_name}
+                onChange={(e) => setForm({ ...form, customer_name: e.target.value })}
+                placeholder="e.g. Rakesh Traders"
+                data-testid="collection-customer-input"
+              />
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <Label>Date</Label>
+                <Label>Entry Date</Label>
                 <Input
                   type="date"
                   value={form.date}
@@ -239,6 +258,17 @@ export default function Collections() {
                   data-testid="collection-date-input"
                 />
               </div>
+              <div>
+                <Label>Invoice Date</Label>
+                <Input
+                  type="date"
+                  value={form.invoice_date}
+                  onChange={(e) => setForm({ ...form, invoice_date: e.target.value })}
+                  data-testid="collection-invoice-date-input"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label>Amount (₹)</Label>
                 <Input
@@ -249,24 +279,24 @@ export default function Collections() {
                   data-testid="collection-amount-input"
                 />
               </div>
-            </div>
-            <div>
-              <Label>Payment Mode</Label>
-              <Select
-                value={form.payment_mode}
-                onValueChange={(v) => setForm({ ...form, payment_mode: v })}
-              >
-                <SelectTrigger data-testid="collection-mode-select">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent className="bg-white">
-                  {MODES.map((m) => (
-                    <SelectItem key={m} value={m}>
-                      {m}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <div>
+                <Label>Payment Mode</Label>
+                <Select
+                  value={form.payment_mode}
+                  onValueChange={(v) => setForm({ ...form, payment_mode: v })}
+                >
+                  <SelectTrigger data-testid="collection-mode-select">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="bg-white">
+                    {MODES.map((m) => (
+                      <SelectItem key={m} value={m}>
+                        {m}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
             <div>
               <Label>Remarks</Label>
